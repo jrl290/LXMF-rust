@@ -3,16 +3,135 @@
 //! Builds on the handle registry in `reticulum_rust::ffi` to expose
 //! LXMRouter and LXMessage operations through opaque handles.
 
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use once_cell::sync::Lazy;
+use reticulum_rust::destination::Destination;
 use reticulum_rust::ffi::{
     destroy_handle, get_handle, store_handle,
 };
 use reticulum_rust::identity::Identity;
 use reticulum_rust::transport::Transport;
+use rmpv::Value;
 
 use crate::lx_message::LXMessage;
-use crate::lxm_router::LXMRouter;
+use crate::lxm_router::{CarrierDone, LXMRouter, PropagationCarrier};
+
+// ---------------------------------------------------------------------------
+// LXMF propagation over the app's rfed.link (RFed-spec/Link.md)
+// ---------------------------------------------------------------------------
+
+/// The paths an RFed node of protocol version 2 takes a client's propagation
+/// operations on, on its `rfed.link`.
+pub const RFED_PROPAGATION_UPLOAD_PATH: &str = "/propagation/upload";
+pub const RFED_PROPAGATION_GET_PATH: &str = "/propagation/get";
+
+/// The app's side of a propagation carrier: send `data` (msgpack) as a
+/// request on `path` over its `rfed.link` to the node, then answer with
+/// `propagation_carrier_complete(token, ...)`. Called on a thread of its own.
+pub type CarrierAsk = Arc<dyn Fn(u64, &str, &[u8]) + Send + Sync>;
+
+/// Carrier requests the app has not answered yet, by token.
+static CARRIER_PENDING: Lazy<Mutex<HashMap<u64, CarrierDone>>> = Lazy::new(|| Mutex::new(HashMap::new()));
+static CARRIER_NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
+
+/// What an RFed node's announce says (RFed SPEC §12): `[node_name,
+/// channel_stamp_cost, protocol_version, propagation_stamp_cost,
+/// propagation_transfer_limit_kb]`. A version-1 node sends the first three.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RfedNodeAnnounce {
+    pub protocol_version: u64,
+    pub propagation_stamp_cost: Option<u32>,
+}
+
+/// Read an RFed node's announce app_data (`RfedNodeAnnounce`). A reader takes
+/// the positions it knows and ignores the rest.
+pub fn rfed_node_announce(app_data: &[u8]) -> Option<RfedNodeAnnounce> {
+    let items = match rmpv::decode::read_value(&mut std::io::Cursor::new(app_data)).ok()? {
+        Value::Array(items) => items,
+        _ => return None,
+    };
+    Some(RfedNodeAnnounce {
+        protocol_version: items.get(2).and_then(Value::as_u64).unwrap_or(0),
+        propagation_stamp_cost: items.get(3).and_then(Value::as_u64).map(|cost| cost as u32),
+    })
+}
+
+/// The announce Transport holds for an RFed node's `rfed.link` (or
+/// `rfed.node`) destination.
+pub fn recall_rfed_node_announce(dest_hash: &[u8]) -> Option<RfedNodeAnnounce> {
+    Identity::recall_app_data(dest_hash).and_then(|app_data| rfed_node_announce(&app_data))
+}
+
+/// The stamp cost to carry the router's propagation with, when the RFed node
+/// behind `rfed_link_hash` takes the propagation operations on its rfed.link
+/// (protocol version 2, with a propagation stamp cost) and is the router's
+/// outbound propagation node (its `lxmf.propagation` is `outbound_node`).
+/// `None` otherwise: the router keeps its link to `lxmf.propagation`.
+fn rfed_carrier_cost(rfed_link_hash: &[u8], outbound_node: Option<&[u8]>) -> Option<u32> {
+    let identity = Identity::recall(rfed_link_hash)?;
+    let propagation = Destination::hash_from_name_and_identity("lxmf.propagation", Some(&identity));
+    if outbound_node != Some(propagation.as_slice()) {
+        return None;
+    }
+    let announce = recall_rfed_node_announce(rfed_link_hash)?;
+    if announce.protocol_version < 2 {
+        return None;
+    }
+    announce.propagation_stamp_cost
+}
+
+/// A carrier whose requests go to `ask`, each on a thread of its own, never
+/// under the router's lock; the app answers with
+/// `propagation_carrier_complete`.
+fn rfed_carrier(ask: CarrierAsk, stamp_cost: u32) -> PropagationCarrier {
+    PropagationCarrier {
+        request: Arc::new(move |path: &str, data: Vec<u8>, done: CarrierDone| {
+            let token = CARRIER_NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
+            CARRIER_PENDING.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(token, done);
+            let ask = ask.clone();
+            let path = path.to_string();
+            std::thread::spawn(move || ask(token, &path, &data));
+        }),
+        upload_path: RFED_PROPAGATION_UPLOAD_PATH.into(),
+        get_path: RFED_PROPAGATION_GET_PATH.into(),
+        stamp_cost,
+    }
+}
+
+/// Install the router's propagation carrier when the RFed node behind
+/// `rfed_link_hash` takes the propagation operations on its rfed.link and is
+/// the router's outbound propagation node, and remove it otherwise
+/// (RFed-spec/Link.md: a client uses those paths only with a node that
+/// announces protocol version 2). Returns whether a carrier is installed.
+///
+/// The app calls this whenever what it decides on may have changed: after it
+/// sets the propagation node, and when its rfed.link comes up (the path
+/// response before it carries the announce).
+pub fn router_sync_rfed_carrier(router_handle: u64, rfed_link_hash: &[u8], ask: CarrierAsk) -> Result<bool, String> {
+    let router: Arc<Mutex<LXMRouter>> = get_handle(router_handle)
+        .ok_or_else(|| "invalid router handle".to_string())?;
+    let mut router = router.lock().map_err(|e| e.to_string())?;
+    let cost = rfed_carrier_cost(rfed_link_hash, router.get_outbound_propagation_node().as_deref());
+    router.set_propagation_carrier(cost.map(|cost| rfed_carrier(ask, cost)));
+    Ok(cost.is_some())
+}
+
+/// The app's answer to carrier request `token`: the node's response
+/// (msgpack), or `None` when the request failed. Returns false for a token
+/// that is not waiting (answered already, or never asked).
+pub fn propagation_carrier_complete(token: u64, response: Option<Vec<u8>>) -> bool {
+    let done = CARRIER_PENDING.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(&token);
+    match done {
+        Some(done) => {
+            done(response);
+            true
+        }
+        None => false,
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Snapshot of a received message (safe to send across FFI)
@@ -1383,5 +1502,59 @@ mod retichat_field_setter_tests {
         assert!(message_set_image(handle, "png", &[]).is_err(), "no data");
         assert!(message_set_image(0, "png", &[1]).is_err(), "invalid handle");
         assert_eq!(fields_bytes(&arc), before, "refusals change nothing");
+    }
+}
+
+#[cfg(test)]
+mod rfed_carrier_tests {
+    use super::*;
+
+    fn app_data(items: Vec<Value>) -> Vec<u8> {
+        let mut out = Vec::new();
+        rmpv::encode::write_value(&mut out, &Value::Array(items)).unwrap();
+        out
+    }
+
+    /// RFed SPEC §12: a version-2 node appends its propagation terms; a
+    /// version-1 node sends three elements and takes no propagation paths.
+    #[test]
+    fn the_node_announce_says_whether_its_rfed_link_carries_propagation() {
+        let v2 = app_data(vec![Value::Binary(b"node".to_vec()), Value::from(8), Value::from(2), Value::from(16), Value::from(256)]);
+        assert_eq!(rfed_node_announce(&v2), Some(RfedNodeAnnounce { protocol_version: 2, propagation_stamp_cost: Some(16) }));
+
+        let v2_no_propagation = app_data(vec![Value::Binary(b"node".to_vec()), Value::Nil, Value::from(2), Value::Nil, Value::Nil]);
+        assert_eq!(rfed_node_announce(&v2_no_propagation), Some(RfedNodeAnnounce { protocol_version: 2, propagation_stamp_cost: None }));
+
+        let v1 = app_data(vec![Value::Binary(b"old".to_vec()), Value::from(8), Value::from(1)]);
+        assert_eq!(rfed_node_announce(&v1), Some(RfedNodeAnnounce { protocol_version: 1, propagation_stamp_cost: None }));
+
+        assert_eq!(rfed_node_announce(b"\xc1"), None);
+    }
+
+    /// Each carrier request goes to the app with a token, off the caller's
+    /// thread, and the app's answer reaches the router once.
+    #[test]
+    fn a_carrier_request_is_answered_by_its_token() {
+        let asked: Arc<Mutex<Vec<(u64, String, Vec<u8>)>>> = Arc::new(Mutex::new(Vec::new()));
+        let record = asked.clone();
+        let carrier = rfed_carrier(Arc::new(move |token, path: &str, data: &[u8]| {
+            record.lock().unwrap().push((token, path.to_string(), data.to_vec()));
+        }), 16);
+        assert_eq!(carrier.upload_path, "/propagation/upload");
+        assert_eq!(carrier.get_path, "/propagation/get");
+        assert_eq!(carrier.stamp_cost, 16);
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        (carrier.request)("/propagation/get", vec![0x92, 0xc0, 0xc0], Box::new(move |response| tx.send(response).unwrap()));
+        let started = std::time::Instant::now();
+        while asked.lock().unwrap().is_empty() {
+            assert!(started.elapsed().as_secs() < 5, "the app was asked");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let (token, path, data) = asked.lock().unwrap()[0].clone();
+        assert_eq!((path.as_str(), data.as_slice()), ("/propagation/get", [0x92u8, 0xc0, 0xc0].as_slice()));
+        assert!(propagation_carrier_complete(token, Some(vec![0xc3])));
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap(), Some(vec![0xc3]));
+        assert!(!propagation_carrier_complete(token, None), "answered once");
     }
 }

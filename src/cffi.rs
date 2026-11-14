@@ -548,6 +548,97 @@ pub extern "C" fn lxmf_client_set_message_state_callback(
     }
 }
 
+/// A propagation carrier request (`lxmf_client_sync_rfed_carrier`): send
+/// `data` (`data_len` bytes, msgpack) as a request on `path` over the app's
+/// rfed.link to its RFed node, then answer it with
+/// `lxmf_propagation_carrier_complete(token, ...)`. Called on a thread of its
+/// own, never under the router's lock; it may block, and must answer once.
+pub type LxmfPropagationCarrierCallback = extern "C" fn(
+    context: *mut std::ffi::c_void,
+    token: u64,
+    path: *const c_char,
+    data: *const u8,
+    data_len: u32,
+);
+
+/// Carry the router's LXMF propagation (uploads and the message get) over the
+/// app's rfed.link to its RFed node, when that node announces protocol
+/// version 2 with a propagation stamp cost and is the router's outbound
+/// propagation node (RFed-spec/Link.md, "LXMF propagation on `rfed.link`");
+/// otherwise remove the carrier, and the router links to `lxmf.propagation`
+/// as before. Call it after setting the propagation node and whenever the
+/// rfed.link comes up. `rfed_link_hash` is the node's rfed.link destination.
+///
+/// Returns 1 when the carrier is installed, 0 when not, -1 on error.
+#[no_mangle]
+pub extern "C" fn lxmf_client_sync_rfed_carrier(
+    client: u64,
+    rfed_link_hash: *const u8,
+    hash_len: u32,
+    callback: LxmfPropagationCarrierCallback,
+    context: *mut std::ffi::c_void,
+) -> i32 {
+    if rfed_link_hash.is_null() || hash_len == 0 {
+        set_error("rfed_link_hash is null or empty");
+        return -1;
+    }
+    let hash = unsafe { std::slice::from_raw_parts(rfed_link_hash, hash_len as usize) }.to_vec();
+    let arc: Arc<Mutex<LxmfClient>> = match get_handle(client) {
+        Some(h) => h,
+        None => {
+            set_error("invalid client handle");
+            return -1;
+        }
+    };
+    let guard = arc.lock().unwrap();
+
+    let ctx = SendPtr(context);
+    let ask: lxmf::CarrierAsk = Arc::new(move |token: u64, path: &str, data: &[u8]| {
+        let path = CString::new(path).unwrap_or_default();
+        callback(ctx.ptr(), token, path.as_ptr(), data.as_ptr(), data.len() as u32);
+    });
+
+    match guard.sync_rfed_carrier(&hash, ask) {
+        Ok(installed) => installed as i32,
+        Err(e) => {
+            set_error(e);
+            -1
+        }
+    }
+}
+
+/// The answer to propagation carrier request `token`: the node's response
+/// (`response_len` bytes, msgpack), or NULL when the request failed.
+/// Returns 0, or -1 when no request is waiting under `token`.
+#[no_mangle]
+pub extern "C" fn lxmf_propagation_carrier_complete(
+    token: u64,
+    response: *const u8,
+    response_len: u32,
+) -> i32 {
+    let response = if response.is_null() {
+        None
+    } else {
+        Some(unsafe { std::slice::from_raw_parts(response, response_len as usize) }.to_vec())
+    };
+    if lxmf::propagation_carrier_complete(token, response) { 0 } else { -1 }
+}
+
+/// The protocol version an RFed node announces on `dest_hash` (its rfed.link
+/// destination, RFed SPEC §12), from the announce Transport holds; 0 when
+/// none is known. From 2 the node takes `/channel/stream/open` with the
+/// fourth element and pushes `/channel/delivery` (RFed-spec/Link.md).
+#[no_mangle]
+pub extern "C" fn lxmf_rfed_node_protocol_version(dest_hash: *const u8, hash_len: u32) -> u32 {
+    if dest_hash.is_null() || hash_len == 0 {
+        return 0;
+    }
+    let hash = unsafe { std::slice::from_raw_parts(dest_hash, hash_len as usize) };
+    lxmf::recall_rfed_node_announce(hash)
+        .map(|announce| announce.protocol_version.min(u32::MAX as u64) as u32)
+        .unwrap_or(0)
+}
+
 /// Register an APP_LINK status callback on the global registry.
 ///
 /// The callback fires whenever an APP_LINK transitions state.  Multiple
