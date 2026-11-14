@@ -120,6 +120,10 @@ pub type CarrierDone = Box<dyn FnOnce(Option<Vec<u8>>) + Send>;
 /// not open it; it hands each request to the app.
 #[derive(Clone)]
 pub struct PropagationCarrier {
+    /// The outbound propagation node (its `lxmf.propagation` hash) this
+    /// carrier reaches. The router uses it only while that is its outbound
+    /// propagation node, so another node's traffic never goes on it.
+    pub node: Vec<u8>,
     /// Send msgpack-encoded `data` as a request on `path`, and call the
     /// completion once, never from inside this call: the router may hold its
     /// own lock and a message's while it asks.
@@ -231,9 +235,10 @@ pub struct LXMRouter {
 	/// `identify`. Used to avoid sending a fresh `identify` packet on every
 	/// poll cycle when the link is already up.
 	pub outbound_propagation_link_identified_id: Option<Vec<u8>>,
-	/// Set while the outbound propagation node is reached through the app's
-	/// link to it rather than a link to its `lxmf.propagation` destination
-	/// (`set_propagation_carrier`).
+	/// How a propagation node is reached through the app's link to it rather
+	/// than a link to its `lxmf.propagation` destination
+	/// (`set_propagation_carrier`); used only while it is the outbound
+	/// propagation node (`carrier`).
 	pub outbound_propagation_carrier: Option<PropagationCarrier>,
 
 	pub message_storage_limit: Option<u64>,
@@ -1900,7 +1905,7 @@ impl LXMRouter {
 								remove = true;
 							} else if lxm.delivery_attempts <= Self::MAX_DELIVERY_ATTEMPTS {
 								let node_hash = self.outbound_propagation_node.clone().unwrap();
-								let carrier = self.outbound_propagation_carrier.clone();
+								let carrier = self.carrier();
 								let active_link = if carrier.is_some() {
 									None
 								} else {
@@ -3407,18 +3412,30 @@ impl LXMRouter {
 	/// `lxmf.propagation` the router held, and no other is opened while it
 	/// is installed.
 	pub fn set_propagation_carrier(&mut self, carrier: Option<PropagationCarrier>) {
-		let was_installed = self.outbound_propagation_carrier.is_some();
-		let installed = carrier.is_some();
+		let was_carried = self.carrier().is_some();
+		let node = carrier.as_ref().map(|carrier| carrier.node.clone());
+		let changed = self.outbound_propagation_carrier.as_ref().map(|carrier| &carrier.node) != node.as_ref();
 		self.outbound_propagation_carrier = carrier;
-		if installed && !was_installed {
+		if self.carrier().is_some() && !was_carried {
 			if let Some(node) = self.outbound_propagation_node.clone() {
 				AppLinks::close(&node);
 			}
 			self.clear_outbound_propagation_link_ref();
 		}
-		if installed != was_installed {
-			log(&format!("[PSYNC] propagation carrier {}", if installed { "installed: no link to lxmf.propagation" } else { "removed" }), LOG_NOTICE, false, false);
+		if changed {
+			match node {
+				Some(node) => log(&format!("[PSYNC] propagation carrier installed for {}: no link to its lxmf.propagation", prettyhexrep(&node)), LOG_NOTICE, false, false),
+				None => log("[PSYNC] propagation carrier removed", LOG_NOTICE, false, false),
+			}
 		}
+	}
+
+	/// The carrier, while the node it reaches is the outbound propagation
+	/// node (`set_propagation_carrier`).
+	fn carrier(&self) -> Option<PropagationCarrier> {
+		self.outbound_propagation_carrier
+			.clone()
+			.filter(|carrier| self.outbound_propagation_node.as_ref() == Some(&carrier.node))
 	}
 
 	/// Upload a PROPAGATED message through the carrier: SENDING now, and on
@@ -3478,7 +3495,7 @@ impl LXMRouter {
 
 	fn get_outbound_propagation_cost(&self) -> Option<u32> {
 		// The carrier's node announced its cost on the link the app holds.
-		if let Some(carrier) = &self.outbound_propagation_carrier {
+		if let Some(carrier) = self.carrier() {
 			return Some(carrier.stamp_cost);
 		}
 		let pn_hash = self.outbound_propagation_node.clone()?;
@@ -3550,7 +3567,7 @@ impl LXMRouter {
 	fn open_persistent_propagation_link(&mut self) {
 		// With a carrier the node is reached on the app's link to it, and
 		// there is no link to `lxmf.propagation` (`set_propagation_carrier`).
-		if self.outbound_propagation_carrier.is_some() {
+		if self.carrier().is_some() {
 			return;
 		}
 		if let Some(node_hash) = self.outbound_propagation_node.clone() {
@@ -4749,7 +4766,7 @@ impl LXMRouter {
 			return;
 		}
 
-		if self.outbound_propagation_carrier.is_some() {
+		if self.carrier().is_some() {
 			// The app's link to the node, which it identified when it set it
 			// up, carries the get (`set_propagation_carrier`).
 			self.send_sync_request(SyncStep::List, Value::Array(vec![Value::Nil, Value::Nil]));
@@ -4803,7 +4820,7 @@ impl LXMRouter {
 	fn send_sync_request(&mut self, step: SyncStep, payload: Value) {
 		let data = Self::encode_value(payload);
 		let router_weak = self.self_handle.clone();
-		if let Some(carrier) = self.outbound_propagation_carrier.clone() {
+		if let Some(carrier) = self.carrier() {
 			(carrier.request)(&carrier.get_path, data, Box::new(move |response| {
 				if let Some(router_arc) = router_weak.as_ref().and_then(|w| w.upgrade()) {
 					if let Ok(mut router) = router_arc.lock() {
@@ -7161,9 +7178,10 @@ mod propagation_carrier_tests {
 			Arc::new(FakeNode { requests: Mutex::new(Vec::new()), answers: Mutex::new(answers.into()) })
 		}
 
-		fn carrier(self: &Arc<Self>, stamp_cost: u32) -> PropagationCarrier {
+		fn carrier(self: &Arc<Self>, for_node: &[u8], stamp_cost: u32) -> PropagationCarrier {
 			let node = self.clone();
 			PropagationCarrier {
+				node: for_node.to_vec(),
 				request: Arc::new(move |path: &str, data: Vec<u8>, done: CarrierDone| {
 					let value = read_value(&mut data.as_slice()).expect("msgpack request data");
 					node.requests.lock().unwrap().push((path.to_string(), value));
@@ -7244,7 +7262,7 @@ mod propagation_carrier_tests {
 			(None, LXMessage::OUTBOUND),
 		] {
 			let node = FakeNode::answering(vec![answer.clone()]);
-			let carrier = node.carrier(0);
+			let carrier = node.carrier(&[0xAA; 16], 0);
 			let (message, lxmf_data) = propagated_to(&receiver);
 			let pdata = message.propagation_packed.clone().unwrap();
 			let attempts = message.delivery_attempts;
@@ -7292,7 +7310,7 @@ mod propagation_carrier_tests {
 		]);
 		{
 			let mut r = router.lock().unwrap();
-			r.set_propagation_carrier(Some(node.carrier(0)));
+			r.set_propagation_carrier(Some(node.carrier(&[0xAB; 16], 0)));
 			r.set_outbound_propagation_node(vec![0xAB; 16]).expect("node");
 			r.request_messages_from_propagation_node(me.clone(), None);
 			assert_eq!(r.propagation_transfer_state, LXMRouter::PR_REQUEST_SENT);
@@ -7321,7 +7339,7 @@ mod propagation_carrier_tests {
 		let node = FakeNode::answering(vec![None]);
 		{
 			let mut r = router.lock().unwrap();
-			r.set_propagation_carrier(Some(node.carrier(0)));
+			r.set_propagation_carrier(Some(node.carrier(&[0xAC; 16], 0)));
 			r.set_outbound_propagation_node(vec![0xAC; 16]).expect("node");
 			r.request_messages_from_propagation_node(Identity::new(true), None);
 		}
@@ -7336,10 +7354,30 @@ mod propagation_carrier_tests {
 		let router = router(&tmp.path("storage"));
 		let node_hash = vec![0xAD; 16];
 		let mut r = router.lock().unwrap();
-		r.set_propagation_carrier(Some(FakeNode::answering(vec![]).carrier(12)));
+		r.set_propagation_carrier(Some(FakeNode::answering(vec![]).carrier(&node_hash, 12)));
 		r.set_outbound_propagation_node(node_hash.clone()).expect("node");
 		r.open_persistent_propagation_link();
 		assert_eq!(AppLinks::status(&node_hash), rns_app_links::APP_LINK_NONE, "no link to lxmf.propagation");
 		assert_eq!(r.get_outbound_propagation_cost(), Some(12));
+	}
+
+	/// A carrier reaches one node: with another outbound propagation node
+	/// the router does not use it, and that node's traffic never goes on it.
+	#[test]
+	fn a_carrier_serves_only_its_own_node() {
+		let tmp = TempDir::new("other_node");
+		let router = router(&tmp.path("storage"));
+		let node = FakeNode::answering(vec![Some(Value::Array(vec![]))]);
+		let mut r = router.lock().unwrap();
+		r.set_propagation_carrier(Some(node.carrier(&[0xAE; 16], 12)));
+		r.set_outbound_propagation_node(vec![0xAF; 16]).expect("another node");
+		assert!(r.carrier().is_none());
+		r.request_messages_from_propagation_node(Identity::new(true), None);
+		drop(r);
+		std::thread::sleep(Duration::from_millis(50));
+		assert!(node.requests().is_empty(), "nothing went on the carrier");
+		let mut r = router.lock().unwrap();
+		r.set_outbound_propagation_node(vec![0xAE; 16]).expect("its node");
+		assert!(r.carrier().is_some(), "used again once its node is the outbound one");
 	}
 }

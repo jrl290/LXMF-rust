@@ -563,11 +563,12 @@ pub type LxmfPropagationCarrierCallback = extern "C" fn(
 
 /// Carry the router's LXMF propagation (uploads and the message get) over the
 /// app's rfed.link to its RFed node, when that node announces protocol
-/// version 2 with a propagation stamp cost and is the router's outbound
-/// propagation node (RFed-spec/Link.md, "LXMF propagation on `rfed.link`");
-/// otherwise remove the carrier, and the router links to `lxmf.propagation`
-/// as before. Call it after setting the propagation node and whenever the
-/// rfed.link comes up. `rfed_link_hash` is the node's rfed.link destination.
+/// version 2 with a propagation stamp cost (RFed-spec/Link.md, "LXMF
+/// propagation on `rfed.link`"); otherwise remove the carrier, and the router
+/// links to `lxmf.propagation` as before. The router uses the carrier while
+/// that node's `lxmf.propagation` is its outbound propagation node. Call it
+/// when the rfed.link is set up and whenever it comes up. `rfed_link_hash` is
+/// the node's rfed.link destination.
 ///
 /// Returns 1 when the carrier is installed, 0 when not, -1 on error.
 #[no_mangle]
@@ -599,7 +600,7 @@ pub extern "C" fn lxmf_client_sync_rfed_carrier(
     });
 
     match guard.sync_rfed_carrier(&hash, ask) {
-        Ok(installed) => installed as i32,
+        Ok(node) => node.is_some() as i32,
         Err(e) => {
             set_error(e);
             -1

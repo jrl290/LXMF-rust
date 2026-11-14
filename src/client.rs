@@ -388,10 +388,10 @@ impl LxmfClient {
     }
 
     /// Carry the router's LXMF propagation over the app's rfed.link when the
-    /// RFed node behind `rfed_link_hash` takes it there and is the outbound
-    /// propagation node (`lxmf::router_sync_rfed_carrier`). Returns whether
-    /// the carrier is installed.
-    pub fn sync_rfed_carrier(&self, rfed_link_hash: &[u8], ask: lxmf::CarrierAsk) -> Result<bool, String> {
+    /// RFed node behind `rfed_link_hash` takes it there
+    /// (`lxmf::router_sync_rfed_carrier`). Returns the node's
+    /// `lxmf.propagation` hash when the carrier is installed.
+    pub fn sync_rfed_carrier(&self, rfed_link_hash: &[u8], ask: lxmf::CarrierAsk) -> Result<Option<Vec<u8>>, String> {
         lxmf::router_sync_rfed_carrier(self.router_handle, rfed_link_hash, ask)
     }
 

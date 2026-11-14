@@ -65,29 +65,26 @@ pub fn recall_rfed_node_announce(dest_hash: &[u8]) -> Option<RfedNodeAnnounce> {
     Identity::recall_app_data(dest_hash).and_then(|app_data| rfed_node_announce(&app_data))
 }
 
-/// The stamp cost to carry the router's propagation with, when the RFed node
-/// behind `rfed_link_hash` takes the propagation operations on its rfed.link
-/// (protocol version 2, with a propagation stamp cost) and is the router's
-/// outbound propagation node (its `lxmf.propagation` is `outbound_node`).
-/// `None` otherwise: the router keeps its link to `lxmf.propagation`.
-fn rfed_carrier_cost(rfed_link_hash: &[u8], outbound_node: Option<&[u8]>) -> Option<u32> {
+/// The node's `lxmf.propagation` and its propagation stamp cost, when the RFed
+/// node behind `rfed_link_hash` takes the propagation operations on its
+/// rfed.link (protocol version 2, with a propagation stamp cost). `None`
+/// otherwise: the router links to `lxmf.propagation` as before.
+fn rfed_carrier_terms(rfed_link_hash: &[u8]) -> Option<(Vec<u8>, u32)> {
     let identity = Identity::recall(rfed_link_hash)?;
-    let propagation = Destination::hash_from_name_and_identity("lxmf.propagation", Some(&identity));
-    if outbound_node != Some(propagation.as_slice()) {
-        return None;
-    }
     let announce = recall_rfed_node_announce(rfed_link_hash)?;
     if announce.protocol_version < 2 {
         return None;
     }
-    announce.propagation_stamp_cost
+    let cost = announce.propagation_stamp_cost?;
+    Some((Destination::hash_from_name_and_identity("lxmf.propagation", Some(&identity)), cost))
 }
 
-/// A carrier whose requests go to `ask`, each on a thread of its own, never
-/// under the router's lock; the app answers with
+/// A carrier to `node` whose requests go to `ask`, each on a thread of its
+/// own, never under the router's lock; the app answers with
 /// `propagation_carrier_complete`.
-fn rfed_carrier(ask: CarrierAsk, stamp_cost: u32) -> PropagationCarrier {
+fn rfed_carrier(node: Vec<u8>, ask: CarrierAsk, stamp_cost: u32) -> PropagationCarrier {
     PropagationCarrier {
+        node,
         request: Arc::new(move |path: &str, data: Vec<u8>, done: CarrierDone| {
             let token = CARRIER_NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
             CARRIER_PENDING.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(token, done);
@@ -101,22 +98,24 @@ fn rfed_carrier(ask: CarrierAsk, stamp_cost: u32) -> PropagationCarrier {
     }
 }
 
-/// Install the router's propagation carrier when the RFed node behind
-/// `rfed_link_hash` takes the propagation operations on its rfed.link and is
-/// the router's outbound propagation node, and remove it otherwise
-/// (RFed-spec/Link.md: a client uses those paths only with a node that
-/// announces protocol version 2). Returns whether a carrier is installed.
+/// Install the router's propagation carrier to the RFed node behind
+/// `rfed_link_hash` when that node takes the propagation operations on its
+/// rfed.link, and remove it otherwise (RFed-spec/Link.md: a client uses those
+/// paths only with a node that announces protocol version 2). The router uses
+/// it while that node's `lxmf.propagation` is its outbound propagation node.
+/// Returns that `lxmf.propagation` hash when the carrier is installed.
 ///
-/// The app calls this whenever what it decides on may have changed: after it
-/// sets the propagation node, and when its rfed.link comes up (the path
-/// response before it carries the announce).
-pub fn router_sync_rfed_carrier(router_handle: u64, rfed_link_hash: &[u8], ask: CarrierAsk) -> Result<bool, String> {
+/// The app calls this whenever what it decides on may have changed: when it
+/// sets its rfed.link up, and when that link comes up (the path response
+/// before it carries the announce).
+pub fn router_sync_rfed_carrier(router_handle: u64, rfed_link_hash: &[u8], ask: CarrierAsk) -> Result<Option<Vec<u8>>, String> {
     let router: Arc<Mutex<LXMRouter>> = get_handle(router_handle)
         .ok_or_else(|| "invalid router handle".to_string())?;
     let mut router = router.lock().map_err(|e| e.to_string())?;
-    let cost = rfed_carrier_cost(rfed_link_hash, router.get_outbound_propagation_node().as_deref());
-    router.set_propagation_carrier(cost.map(|cost| rfed_carrier(ask, cost)));
-    Ok(cost.is_some())
+    let terms = rfed_carrier_terms(rfed_link_hash);
+    let node = terms.as_ref().map(|(node, _)| node.clone());
+    router.set_propagation_carrier(terms.map(|(node, cost)| rfed_carrier(node, ask, cost)));
+    Ok(node)
 }
 
 /// The app's answer to carrier request `token`: the node's response
@@ -1537,9 +1536,10 @@ mod rfed_carrier_tests {
     fn a_carrier_request_is_answered_by_its_token() {
         let asked: Arc<Mutex<Vec<(u64, String, Vec<u8>)>>> = Arc::new(Mutex::new(Vec::new()));
         let record = asked.clone();
-        let carrier = rfed_carrier(Arc::new(move |token, path: &str, data: &[u8]| {
+        let carrier = rfed_carrier(vec![0x11; 16], Arc::new(move |token, path: &str, data: &[u8]| {
             record.lock().unwrap().push((token, path.to_string(), data.to_vec()));
         }), 16);
+        assert_eq!(carrier.node, vec![0x11; 16]);
         assert_eq!(carrier.upload_path, "/propagation/upload");
         assert_eq!(carrier.get_path, "/propagation/get");
         assert_eq!(carrier.stamp_cost, 16);
