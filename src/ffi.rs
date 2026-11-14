@@ -65,18 +65,16 @@ pub fn recall_rfed_node_announce(dest_hash: &[u8]) -> Option<RfedNodeAnnounce> {
     Identity::recall_app_data(dest_hash).and_then(|app_data| rfed_node_announce(&app_data))
 }
 
-/// The node's `lxmf.propagation` and its propagation stamp cost, when the RFed
-/// node behind `rfed_link_hash` takes the propagation operations on its
-/// rfed.link (protocol version 2, with a propagation stamp cost). `None`
-/// otherwise: the router links to `lxmf.propagation` as before.
-fn rfed_carrier_terms(rfed_link_hash: &[u8]) -> Option<(Vec<u8>, u32)> {
-    let identity = Identity::recall(rfed_link_hash)?;
+/// The propagation stamp cost the RFed node behind `rfed_link_hash` takes the
+/// propagation operations on its rfed.link with (protocol version 2, with a
+/// propagation stamp cost). `None` otherwise: the router links to its
+/// `lxmf.propagation` as before.
+fn rfed_carrier_cost(rfed_link_hash: &[u8]) -> Option<u32> {
     let announce = recall_rfed_node_announce(rfed_link_hash)?;
     if announce.protocol_version < 2 {
         return None;
     }
-    let cost = announce.propagation_stamp_cost?;
-    Some((Destination::hash_from_name_and_identity("lxmf.propagation", Some(&identity)), cost))
+    announce.propagation_stamp_cost
 }
 
 /// A carrier to `node` whose requests go to `ask`, each on a thread of its
@@ -100,22 +98,50 @@ fn rfed_carrier(node: Vec<u8>, ask: CarrierAsk, stamp_cost: u32) -> PropagationC
 
 /// Install the router's propagation carrier to the RFed node behind
 /// `rfed_link_hash` when that node takes the propagation operations on its
-/// rfed.link, and remove it otherwise (RFed-spec/Link.md: a client uses those
-/// paths only with a node that announces protocol version 2). The router uses
-/// it while that node's `lxmf.propagation` is its outbound propagation node.
-/// Returns that `lxmf.propagation` hash when the carrier is installed.
+/// rfed.link, and remove a carrier to that node otherwise (RFed-spec/Link.md:
+/// a client uses those paths only with a node that announces protocol version
+/// 2). A carrier to another node is left as it is, and nothing is decided for
+/// a node whose identity is not known yet. The router uses the carrier while
+/// its node's `lxmf.propagation` is its outbound propagation node. Returns the
+/// `lxmf.propagation` hash the router's carrier reaches after the call, if any.
 ///
-/// The app calls this whenever what it decides on may have changed: when it
-/// sets its rfed.link up, and when that link comes up (the path response
-/// before it carries the announce).
+/// The app calls this for the RFed node it propagates through, whenever what
+/// it decides on may have changed: when it sets its rfed.link up, and when
+/// that link comes up (the path response before it carries the announce).
 pub fn router_sync_rfed_carrier(router_handle: u64, rfed_link_hash: &[u8], ask: CarrierAsk) -> Result<Option<Vec<u8>>, String> {
     let router: Arc<Mutex<LXMRouter>> = get_handle(router_handle)
         .ok_or_else(|| "invalid router handle".to_string())?;
     let mut router = router.lock().map_err(|e| e.to_string())?;
-    let terms = rfed_carrier_terms(rfed_link_hash);
-    let node = terms.as_ref().map(|(node, _)| node.clone());
-    router.set_propagation_carrier(terms.map(|(node, cost)| rfed_carrier(node, ask, cost)));
-    Ok(node)
+    if let Some(identity) = Identity::recall(rfed_link_hash) {
+        let node = Destination::hash_from_name_and_identity("lxmf.propagation", Some(&identity));
+        let current = router.outbound_propagation_carrier.as_ref().map(|carrier| carrier.node.clone());
+        match carrier_change(current.as_deref(), &node, rfed_carrier_cost(rfed_link_hash)) {
+            CarrierChange::Install(cost) => router.set_propagation_carrier(Some(rfed_carrier(node, ask, cost))),
+            CarrierChange::Remove => router.set_propagation_carrier(None),
+            CarrierChange::Keep => {}
+        }
+    }
+    Ok(router.outbound_propagation_carrier.as_ref().map(|carrier| carrier.node.clone()))
+}
+
+/// What a sync for the RFed node whose `lxmf.propagation` is `node`, which
+/// announces `cost` (`rfed_carrier_cost`), does to a carrier to `current`.
+#[derive(Debug, PartialEq, Eq)]
+enum CarrierChange {
+    /// The node takes the propagation on its rfed.link: carry it there.
+    Install(u32),
+    /// It does not, and the carrier reaches it: remove the carrier.
+    Remove,
+    /// It does not, and the carrier reaches another node, or there is none.
+    Keep,
+}
+
+fn carrier_change(current: Option<&[u8]>, node: &[u8], cost: Option<u32>) -> CarrierChange {
+    match cost {
+        Some(cost) => CarrierChange::Install(cost),
+        None if current == Some(node) => CarrierChange::Remove,
+        None => CarrierChange::Keep,
+    }
 }
 
 /// The app's answer to carrier request `token`: the node's response
@@ -1528,6 +1554,19 @@ mod rfed_carrier_tests {
         assert_eq!(rfed_node_announce(&v1), Some(RfedNodeAnnounce { protocol_version: 1, propagation_stamp_cost: None }));
 
         assert_eq!(rfed_node_announce(b"\xc1"), None);
+    }
+
+    /// A node of version 2 is carried; a node that is not loses only a carrier
+    /// to itself, never one to another node (an app links to the RFed node it
+    /// propagates through and to the nodes its channels live on).
+    #[test]
+    fn a_sync_for_one_node_never_removes_a_carrier_to_another() {
+        let (ours, theirs) = (vec![0x01; 16], vec![0x02; 16]);
+        assert_eq!(carrier_change(None, &ours, Some(16)), CarrierChange::Install(16));
+        assert_eq!(carrier_change(Some(&theirs), &ours, Some(16)), CarrierChange::Install(16));
+        assert_eq!(carrier_change(Some(&ours), &ours, None), CarrierChange::Remove);
+        assert_eq!(carrier_change(Some(&ours), &theirs, None), CarrierChange::Keep, "a version-1 channel node");
+        assert_eq!(carrier_change(None, &ours, None), CarrierChange::Keep);
     }
 
     /// Each carrier request goes to the app with a token, off the caller's

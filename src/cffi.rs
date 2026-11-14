@@ -564,13 +564,15 @@ pub type LxmfPropagationCarrierCallback = extern "C" fn(
 /// Carry the router's LXMF propagation (uploads and the message get) over the
 /// app's rfed.link to its RFed node, when that node announces protocol
 /// version 2 with a propagation stamp cost (RFed-spec/Link.md, "LXMF
-/// propagation on `rfed.link`"); otherwise remove the carrier, and the router
-/// links to `lxmf.propagation` as before. The router uses the carrier while
-/// that node's `lxmf.propagation` is its outbound propagation node. Call it
-/// when the rfed.link is set up and whenever it comes up. `rfed_link_hash` is
-/// the node's rfed.link destination.
+/// propagation on `rfed.link`"); otherwise remove a carrier to that node, and
+/// the router links to `lxmf.propagation` as before. The router uses the
+/// carrier while that node's `lxmf.propagation` is its outbound propagation
+/// node. Call it for the RFed node the app propagates through, when its
+/// rfed.link is set up and whenever it comes up. `rfed_link_hash` is the
+/// node's rfed.link destination.
 ///
-/// Returns 1 when the carrier is installed, 0 when not, -1 on error.
+/// Returns 1 when the router's carrier reaches that node after the call, 0
+/// when not, -1 on error.
 #[no_mangle]
 pub extern "C" fn lxmf_client_sync_rfed_carrier(
     client: u64,
@@ -599,8 +601,10 @@ pub extern "C" fn lxmf_client_sync_rfed_carrier(
         callback(ctx.ptr(), token, path.as_ptr(), data.as_ptr(), data.len() as u32);
     });
 
+    let this_node = reticulum_rust::identity::Identity::recall(&hash)
+        .map(|identity| reticulum_rust::destination::Destination::hash_from_name_and_identity("lxmf.propagation", Some(&identity)));
     match guard.sync_rfed_carrier(&hash, ask) {
-        Ok(node) => node.is_some() as i32,
+        Ok(node) => (node.is_some() && node == this_node) as i32,
         Err(e) => {
             set_error(e);
             -1
