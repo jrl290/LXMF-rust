@@ -146,6 +146,9 @@ pub struct PropagationCarrier {
     /// (msgpack). Call the completion once with the answer as `/get` gives
     /// it, never from inside this call.
     pub get: Arc<dyn Fn(Vec<u8>, CarrierDone) + Send + Sync>,
+    /// The stamp cost the node takes an upload at by this way: the router
+    /// stamps each upload it carries at it, and asks no announce for it.
+    pub stamp_cost: u32,
 }
 
 /// One request of the two-phase message get (`send_sync_request`).
@@ -3395,8 +3398,9 @@ impl LXMRouter {
 	///
 	/// While a carrier reaches the outbound propagation node the router holds
 	/// no link to its `lxmf.propagation`: installing one closes a link to it
-	/// the router held, and no other is opened while it is installed. With no
-	/// carrier the router does exactly what it does without this.
+	/// the router held, and no other is opened while it is installed; and the
+	/// router stamps its uploads at the carrier's cost. With no carrier the
+	/// router does exactly what it does without this.
 	pub fn set_propagation_carrier(&mut self, carrier: Option<PropagationCarrier>) {
 		let was_carried = self.carrier().is_some();
 		let node = carrier.as_ref().map(|carrier| carrier.node.clone());
@@ -3479,6 +3483,10 @@ impl LXMRouter {
 	}
 
 	fn get_outbound_propagation_cost(&self) -> Option<u32> {
+		// An upload by the carrier goes at the cost the carrier gives.
+		if let Some(carrier) = self.carrier() {
+			return Some(carrier.stamp_cost);
+		}
 		let pn_hash = self.outbound_propagation_node.clone()?;
 		let target_cost = Identity::recall_app_data(&pn_hash)
 			.and_then(|data| if pn_announce_data_is_valid(&data) { Self::decode_value(&data) } else { None })
@@ -7169,9 +7177,14 @@ mod propagation_carrier_tests {
 		}
 
 		fn carrier(self: &Arc<Self>, for_node: &[u8]) -> PropagationCarrier {
+			self.carrier_at(for_node, 0)
+		}
+
+		fn carrier_at(self: &Arc<Self>, for_node: &[u8], stamp_cost: u32) -> PropagationCarrier {
 			let (uploads, gets) = (self.clone(), self.clone());
 			PropagationCarrier {
 				node: for_node.to_vec(),
+				stamp_cost,
 				upload: Arc::new(move |pdata: Vec<u8>, done: UploadDone| {
 					uploads.uploads.lock().unwrap().push(pdata);
 					let outcome = uploads.outcomes.lock().unwrap().pop_front().unwrap_or(CarriedUpload::NotProved);
@@ -7327,20 +7340,54 @@ mod propagation_carrier_tests {
 		wait_until("the failure", || router.lock().unwrap().propagation_transfer_state == LXMRouter::PR_TRANSFER_FAILED);
 	}
 
-	/// With a carrier no link to `lxmf.propagation` is opened, and the stamp
-	/// cost is read as it is with none: from the node's `lxmf.propagation`
-	/// announce, of which none is known here.
+	/// With a carrier no link to `lxmf.propagation` is opened, and an upload
+	/// is stamped at the carrier's cost, with no announce asked for. With the
+	/// carrier removed the cost is read from the node's announce again, of
+	/// which none is known here.
 	#[test]
-	fn with_a_carrier_no_propagation_link_is_opened() {
+	fn with_a_carrier_no_propagation_link_is_opened_and_its_cost_is_the_stamps() {
 		let tmp = TempDir::new("no_link");
 		let router = router(&tmp.path("storage"));
 		let node_hash = vec![0xAD; 16];
 		let mut r = router.lock().unwrap();
-		r.set_propagation_carrier(Some(FakeNode::ending(vec![], vec![]).carrier(&node_hash)));
+		r.set_propagation_carrier(Some(FakeNode::ending(vec![], vec![]).carrier_at(&node_hash, 8)));
 		r.set_outbound_propagation_node(node_hash.clone()).expect("node");
 		r.open_persistent_propagation_link();
 		assert_eq!(AppLinks::status(&node_hash), rns_app_links::APP_LINK_NONE, "no link to lxmf.propagation");
-		assert_eq!(r.get_outbound_propagation_cost(), None, "no announce of the node, no cost: as with no carrier");
+		assert_eq!(r.get_outbound_propagation_cost(), Some(8), "the carrier's cost");
+		r.set_propagation_carrier(None);
+		assert_eq!(r.get_outbound_propagation_cost(), None, "no carrier: the announce's, as before, and none is known");
+	}
+
+	/// The router stamps a carried upload at the carrier's cost: the message
+	/// it hands over ends in a stamp worth that much.
+	#[test]
+	fn a_carried_upload_is_stamped_at_the_carriers_cost() {
+		let tmp = TempDir::new("stamp");
+		let router = router(&tmp.path("storage"));
+		let node = FakeNode::ending(vec![CarriedUpload::Held], vec![]);
+		let node_hash = vec![0xB0; 16];
+		{
+			let mut r = router.lock().unwrap();
+			r.set_propagation_carrier(Some(node.carrier_at(&node_hash, 6)));
+			r.set_outbound_propagation_node(node_hash.clone()).expect("node");
+		}
+		let (message, _) = propagated_to(&Identity::new(true));
+		router.lock().unwrap().handle_outbound(Arc::new(Mutex::new(message)));
+		wait_until("the upload", || !node.uploads().is_empty());
+		let upload = node.uploads().remove(0);
+		let stamped = match read_value(&mut upload.as_slice()).unwrap() {
+			Value::Array(parts) => match &parts[1] {
+				Value::Array(datas) => match &datas[0] {
+					Value::Binary(data) => data.clone(),
+					other => panic!("{other:?}"),
+				},
+				other => panic!("{other:?}"),
+			},
+			other => panic!("{other:?}"),
+		};
+		let worth = crate::lx_stamper::validate_pn_stamp(&stamped, 6).map(|(_, _, value, _)| value);
+		assert!(worth.is_some_and(|w| w >= 6), "stamped at the carrier's 6: {worth:?}");
 	}
 
 	/// A carrier reaches one node: with another outbound propagation node
