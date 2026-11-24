@@ -387,12 +387,13 @@ impl LxmfClient {
         lxmf::router_set_message_state_callback(self.router_handle, cb)
     }
 
-    /// Carry the router's LXMF propagation over the app's rfed.link when the
-    /// RFed node behind `rfed_link_hash` takes it there
-    /// (`lxmf::router_sync_rfed_carrier`). Returns the node's
-    /// `lxmf.propagation` hash when the carrier is installed.
-    pub fn sync_rfed_carrier(&self, rfed_link_hash: &[u8], ask: lxmf::CarrierAsk) -> Result<Option<Vec<u8>>, String> {
-        lxmf::router_sync_rfed_carrier(self.router_handle, rfed_link_hash, ask)
+    /// Set, or with `None` remove, the router's propagation carrier
+    /// (`LXMRouter::set_propagation_carrier`). Returns the node it reaches.
+    pub fn set_propagation_carrier(
+        &self,
+        carrier: Option<crate::lxm_router::PropagationCarrier>,
+    ) -> Result<Option<Vec<u8>>, String> {
+        lxmf::router_set_propagation_carrier(self.router_handle, carrier)
     }
 
     /// Register a callback fired whenever an APP_LINK transitions status.

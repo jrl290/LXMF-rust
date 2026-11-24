@@ -106,59 +106,46 @@ pub struct AvailableTickets {
 /// into its own `outbound_links` map for the existing DIRECT-send picker.
 pub use app_links::AppLinkSpec;
 
-/// Called once when a carrier request ends: `Some(response)` (msgpack) when
-/// the node answered, `None` when the request failed.
+/// Called once when a carried request of the message get ends: `Some(answer)`
+/// (msgpack), the answer as LXMF's `/get` gives it, or `None` when none came.
 pub type CarrierDone = Box<dyn FnOnce(Option<Vec<u8>>) + Send>;
 
-/// How the router reaches its outbound propagation node when not by a link to
-/// that node's `lxmf.propagation` destination (`set_propagation_carrier`).
-///
-/// An RFed node of protocol version 2 takes a client's propagation operations
-/// as requests on its `rfed.link` (RFed-spec/Link.md, "LXMF propagation on
-/// `rfed.link`"), the one link the app holds to it. The app owns that link:
-/// when it is up, and over a slow route when it closes. So the router does
-/// not open it; it hands each request to the app.
+/// How a carried upload ended (`PropagationCarrier::upload`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CarriedUpload {
+    /// The propagation node holds the message, as when it proves an upload.
+    Held,
+    /// The node refused it, with one of LXMF's error codes
+    /// (`LXMPeer::ERROR_*`).
+    Refused(u8),
+    /// Nothing proved the upload, as when its receipt times out.
+    NotProved,
+}
+
+/// Called once when a carried upload ends.
+pub type UploadDone = Box<dyn FnOnce(CarriedUpload) + Send>;
+
+/// A way to the outbound propagation node that the app holds, which carries
+/// the router's two propagation operations in place of a link to the node's
+/// `lxmf.propagation` destination (`set_propagation_carrier`). The app owns
+/// that way: when it is up, and when it closes. So the router opens no link
+/// to the node while a carrier reaches it; it hands each operation to the
+/// app, in LXMF's own terms.
 #[derive(Clone)]
 pub struct PropagationCarrier {
     /// The outbound propagation node (its `lxmf.propagation` hash) this
     /// carrier reaches. The router uses it only while that is its outbound
     /// propagation node, so another node's traffic never goes on it.
     pub node: Vec<u8>,
-    /// Send msgpack-encoded `data` as a request on `path`, and call the
-    /// completion once, never from inside this call: the router may hold its
-    /// own lock and a message's while it asks.
-    pub request: Arc<dyn Fn(&str, Vec<u8>, CarrierDone) + Send + Sync>,
-    /// The upload path, whose answer is the proof: `true`, or `[code]`.
-    pub upload_path: String,
-    /// The path of the two-phase message get, answered as `/get` is.
-    pub get_path: String,
-    /// The node's propagation stamp cost, from its announce.
-    pub stamp_cost: u32,
-}
-
-/// What a carrier upload's answer said (`PropagationCarrier::upload_path`).
-#[derive(Debug, PartialEq, Eq)]
-enum CarrierUploadAnswer {
-    /// `true`: the node validated and holds the message.
-    Held,
-    /// `[code]`: the node refused it (`LXMPeer::ERROR_*`).
-    Refused(u8),
-    /// No answer, or one that proves nothing.
-    NotProved,
-}
-
-impl CarrierUploadAnswer {
-    fn read(response: Option<&[u8]>) -> Self {
-        let value = response.and_then(|bytes| read_value(&mut std::io::Cursor::new(bytes)).ok());
-        match value {
-            Some(Value::Boolean(true)) => Self::Held,
-            Some(Value::Array(items)) => match items.first().and_then(Value::as_u64) {
-                Some(code) => Self::Refused(code as u8),
-                None => Self::NotProved,
-            },
-            _ => Self::NotProved,
-        }
-    }
+    /// Upload one message: its `propagation_packed`, the upload as LXMF sends
+    /// it to a propagation node. Call the completion once, never from inside
+    /// this call: the router may hold its own lock and the message's while it
+    /// hands the upload over.
+    pub upload: Arc<dyn Fn(Vec<u8>, UploadDone) + Send + Sync>,
+    /// Send one request of the message get: the data of LXMF's `/get`
+    /// (msgpack). Call the completion once with the answer as `/get` gives
+    /// it, never from inside this call.
+    pub get: Arc<dyn Fn(Vec<u8>, CarrierDone) + Send + Sync>,
 }
 
 /// One request of the two-phase message get (`send_sync_request`).
@@ -1913,8 +1900,8 @@ impl LXMRouter {
 										.filter(|handle| handle.status() == reticulum_rust::link::STATE_ACTIVE)
 								};
 								if let Some(carrier) = carrier {
-									// The node takes the upload as a request on the
-									// app's link to it (`set_propagation_carrier`).
+									// The upload goes by the app's way to the node
+									// (`set_propagation_carrier`).
 									if lxm.state != LXMessage::SENDING
 										&& lxm.next_delivery_attempt.map(|t| now() > t).unwrap_or(true)
 									{
@@ -3403,14 +3390,13 @@ impl LXMRouter {
 	}
 
 	/// Reach the outbound propagation node through `carrier` — its uploads
-	/// and its message get as requests on a link the app holds — or, with
-	/// `None`, by a link to its `lxmf.propagation` destination again.
+	/// and its message get carried on a way to the node the app holds — or,
+	/// with `None`, by a link to its `lxmf.propagation` destination again.
 	///
-	/// RFed-spec/Link.md: with an RFed node that announces protocol version 2
-	/// a client holds one link to the node, its `rfed.link`, and no link to
-	/// `lxmf.propagation`. So installing a carrier closes a link to
-	/// `lxmf.propagation` the router held, and no other is opened while it
-	/// is installed.
+	/// While a carrier reaches the outbound propagation node the router holds
+	/// no link to its `lxmf.propagation`: installing one closes a link to it
+	/// the router held, and no other is opened while it is installed. With no
+	/// carrier the router does exactly what it does without this.
 	pub fn set_propagation_carrier(&mut self, carrier: Option<PropagationCarrier>) {
 		let was_carried = self.carrier().is_some();
 		let node = carrier.as_ref().map(|carrier| carrier.node.clone());
@@ -3438,12 +3424,12 @@ impl LXMRouter {
 			.filter(|carrier| self.outbound_propagation_node.as_ref() == Some(&carrier.node))
 	}
 
-	/// Upload a PROPAGATED message through the carrier: SENDING now, and on
-	/// the node's answer, which is the proof (RFed-spec/Link.md), SENT when it
-	/// holds the message, REJECTED when it refused it — `[ERROR_INVALID_STAMP]`
-	/// is what LXMRouter rejects a message for on `lxmf.propagation` too — and
-	/// OUTBOUND for another attempt after DELIVERY_RETRY_WAIT when no answer
-	/// proved anything, as when a receipt times out on the link.
+	/// Upload a PROPAGATED message through the carrier: SENDING now, and when
+	/// the carrier says how the upload ended, SENT when the node holds the
+	/// message, REJECTED when it refused it — `ERROR_INVALID_STAMP` is what
+	/// LXMRouter rejects a message for on `lxmf.propagation` too — and
+	/// OUTBOUND for another attempt after DELIVERY_RETRY_WAIT when nothing
+	/// proved it, as when a receipt times out on the link.
 	fn upload_via_carrier(
 		&self,
 		carrier: &PropagationCarrier,
@@ -3456,28 +3442,27 @@ impl LXMRouter {
 		let msg = message.clone();
 		let wake = self.outbound_wake_tx.clone();
 		let label = message_label.to_string();
-		let path = carrier.upload_path.clone();
 		lxm.state = LXMessage::SENDING;
 		lxm.progress = start_progress;
-		log(&format!("[POB][{}] PROPAGATED uploading {} bytes as {} on the carrier, awaiting its answer", message_label, pdata.len(), path), LOG_NOTICE, false, false);
-		(carrier.request)(&path, Self::encode_value(Value::Binary(pdata)), Box::new(move |response| {
-			match CarrierUploadAnswer::read(response.as_deref()) {
-				CarrierUploadAnswer::Held => {
+		log(&format!("[POB][{}] PROPAGATED uploading {} bytes on the carrier, awaiting its outcome", message_label, pdata.len()), LOG_NOTICE, false, false);
+		(carrier.upload)(pdata, Box::new(move |outcome| {
+			match outcome {
+				CarriedUpload::Held => {
 					mark_propagated_shared(&msg);
 					log(&format!("[POB][{}] PROPAGATED held by propagation node → SENT", label), LOG_NOTICE, false, false);
 				}
-				CarrierUploadAnswer::Refused(code) => {
+				CarriedUpload::Refused(code) => {
 					if let Ok(mut message) = msg.lock() {
 						message.state = LXMessage::REJECTED;
 					}
 					log(&format!("[POB][{}] Message rejected by propagation node (0x{:02x})", label, code), LOG_ERROR, false, false);
 				}
-				CarrierUploadAnswer::NotProved => {
+				CarriedUpload::NotProved => {
 					propagation_packet_timed_out_shared(&msg);
 					if let Ok(mut message) = msg.lock() {
 						message.next_delivery_attempt = Some(now() + Self::DELIVERY_RETRY_WAIT);
 					}
-					log(&format!("[POB][{}] PROPAGATED upload not answered → OUTBOUND", label), LOG_NOTICE, false, false);
+					log(&format!("[POB][{}] PROPAGATED upload not proved → OUTBOUND", label), LOG_NOTICE, false, false);
 				}
 			}
 			let _ = wake.send(());
@@ -3494,10 +3479,6 @@ impl LXMRouter {
 	}
 
 	fn get_outbound_propagation_cost(&self) -> Option<u32> {
-		// The carrier's node announced its cost on the link the app holds.
-		if let Some(carrier) = self.carrier() {
-			return Some(carrier.stamp_cost);
-		}
 		let pn_hash = self.outbound_propagation_node.clone()?;
 		let target_cost = Identity::recall_app_data(&pn_hash)
 			.and_then(|data| if pn_announce_data_is_valid(&data) { Self::decode_value(&data) } else { None })
@@ -4814,14 +4795,14 @@ impl LXMRouter {
 	}
 
 	/// Send one request of the message get to the outbound propagation node:
-	/// on its link's `/get`, or on the carrier's get path
-	/// (`set_propagation_carrier`). The answer goes to the step's handler,
-	/// and a failed request to `sync_request_failed`.
+	/// on its link's `/get`, or by the carrier (`set_propagation_carrier`).
+	/// The answer goes to the step's handler, and a failed request to
+	/// `sync_request_failed`.
 	fn send_sync_request(&mut self, step: SyncStep, payload: Value) {
 		let data = Self::encode_value(payload);
 		let router_weak = self.self_handle.clone();
 		if let Some(carrier) = self.carrier() {
-			(carrier.request)(&carrier.get_path, data, Box::new(move |response| {
+			(carrier.get)(data, Box::new(move |response| {
 				if let Some(router_arc) = router_weak.as_ref().and_then(|w| w.upgrade()) {
 					if let Ok(mut router) = router_arc.lock() {
 						match (step, response) {
@@ -7129,13 +7110,14 @@ mod delivered_ids_tests {
 	}
 }
 
-/// RFed-spec/Link.md: with an RFed node of protocol version 2 the router
-/// reaches the propagation node through the app's `rfed.link`
-/// (`set_propagation_carrier`). These drive the router against a fake node
-/// that answers each carrier request on a thread of its own, as the apps do.
+/// The propagation carrier (`set_propagation_carrier`): the router reaches its
+/// propagation node by a way the app holds, which carries its upload and its
+/// message get in LXMF's own terms. These drive the router against a fake node
+/// that ends each operation on a thread of its own, as an app does.
 #[cfg(test)]
 mod propagation_carrier_tests {
 	use super::*;
+	use crate::lxm_peer::LXMPeer;
 	use std::time::{Duration, Instant};
 
 	struct TempDir(std::path::PathBuf);
@@ -7165,37 +7147,51 @@ mod propagation_carrier_tests {
 		.expect("router")
 	}
 
-	/// A node that answers each request with the next scripted answer
-	/// (`None`: the request failed), from a thread of its own.
+	/// The node at the far end of the app's way: it takes each upload and
+	/// each request of the get, and ends it with the next scripted outcome
+	/// (for the get, `None`: no answer), from a thread of its own.
 	#[derive(Default)]
 	struct FakeNode {
-		requests: Mutex<Vec<(String, Value)>>,
+		uploads: Mutex<Vec<Vec<u8>>>,
+		gets: Mutex<Vec<Value>>,
+		outcomes: Mutex<VecDeque<CarriedUpload>>,
 		answers: Mutex<VecDeque<Option<Value>>>,
 	}
 
 	impl FakeNode {
-		fn answering(answers: Vec<Option<Value>>) -> Arc<Self> {
-			Arc::new(FakeNode { requests: Mutex::new(Vec::new()), answers: Mutex::new(answers.into()) })
+		fn ending(outcomes: Vec<CarriedUpload>, answers: Vec<Option<Value>>) -> Arc<Self> {
+			Arc::new(FakeNode {
+				uploads: Mutex::new(Vec::new()),
+				gets: Mutex::new(Vec::new()),
+				outcomes: Mutex::new(outcomes.into()),
+				answers: Mutex::new(answers.into()),
+			})
 		}
 
-		fn carrier(self: &Arc<Self>, for_node: &[u8], stamp_cost: u32) -> PropagationCarrier {
-			let node = self.clone();
+		fn carrier(self: &Arc<Self>, for_node: &[u8]) -> PropagationCarrier {
+			let (uploads, gets) = (self.clone(), self.clone());
 			PropagationCarrier {
 				node: for_node.to_vec(),
-				request: Arc::new(move |path: &str, data: Vec<u8>, done: CarrierDone| {
-					let value = read_value(&mut data.as_slice()).expect("msgpack request data");
-					node.requests.lock().unwrap().push((path.to_string(), value));
-					let answer = node.answers.lock().unwrap().pop_front().flatten();
+				upload: Arc::new(move |pdata: Vec<u8>, done: UploadDone| {
+					uploads.uploads.lock().unwrap().push(pdata);
+					let outcome = uploads.outcomes.lock().unwrap().pop_front().unwrap_or(CarriedUpload::NotProved);
+					std::thread::spawn(move || done(outcome));
+				}),
+				get: Arc::new(move |data: Vec<u8>, done: CarrierDone| {
+					let value = read_value(&mut data.as_slice()).expect("msgpack get data");
+					gets.gets.lock().unwrap().push(value);
+					let answer = gets.answers.lock().unwrap().pop_front().flatten();
 					std::thread::spawn(move || done(answer.map(LXMRouter::encode_value)));
 				}),
-				upload_path: "/propagation/upload".into(),
-				get_path: "/propagation/get".into(),
-				stamp_cost,
 			}
 		}
 
-		fn requests(&self) -> Vec<(String, Value)> {
-			self.requests.lock().unwrap().clone()
+		fn uploads(&self) -> Vec<Vec<u8>> {
+			self.uploads.lock().unwrap().clone()
+		}
+
+		fn gets(&self) -> Vec<Value> {
+			self.gets.lock().unwrap().clone()
 		}
 	}
 
@@ -7216,7 +7212,7 @@ mod propagation_carrier_tests {
 			.expect("source");
 		let (dest_hash, source_hash) = (dest.hash.clone(), source.hash.clone());
 		let mut message = LXMessage::new(
-			Some(dest), Some(source), Some(b"over rfed.link".to_vec()), Some(Vec::new()), None,
+			Some(dest), Some(source), Some(b"by the app's way".to_vec()), Some(Vec::new()), None,
 			Some(LXMessage::PROPAGATED), Some(dest_hash), Some(source_hash), None, false,
 		)
 		.expect("message");
@@ -7235,34 +7231,22 @@ mod propagation_carrier_tests {
 		(message, lxmf_data)
 	}
 
+	/// The carrier is handed the upload as LXMF sends it, its
+	/// `propagation_packed`, and its outcome decides the state: held is SENT,
+	/// refused REJECTED, and not proved sends the message back to OUTBOUND for
+	/// its next attempt.
 	#[test]
-	fn the_upload_answer_is_read_as_the_spec_gives_it() {
-		let bytes = |value: Value| LXMRouter::encode_value(value);
-		assert_eq!(CarrierUploadAnswer::read(Some(&bytes(Value::Boolean(true)))), CarrierUploadAnswer::Held);
-		assert_eq!(
-			CarrierUploadAnswer::read(Some(&bytes(Value::Array(vec![Value::from(0xF5)])))),
-			CarrierUploadAnswer::Refused(0xF5),
-		);
-		assert_eq!(CarrierUploadAnswer::read(Some(&bytes(Value::Boolean(false)))), CarrierUploadAnswer::NotProved);
-		assert_eq!(CarrierUploadAnswer::read(Some(&bytes(Value::from(0xF5)))), CarrierUploadAnswer::NotProved, "a bare code proves nothing");
-		assert_eq!(CarrierUploadAnswer::read(Some(b"\xc1")), CarrierUploadAnswer::NotProved);
-		assert_eq!(CarrierUploadAnswer::read(None), CarrierUploadAnswer::NotProved);
-	}
-
-	/// The answer is the proof: `true` is SENT, `[code]` REJECTED, and no
-	/// answer sends the message back to OUTBOUND for its next attempt.
-	#[test]
-	fn an_upload_goes_by_the_carrier_and_its_answer_decides_the_state() {
+	fn an_upload_goes_as_lxmf_sends_it_and_its_outcome_decides_the_state() {
 		let tmp = TempDir::new("upload");
 		let router = router(&tmp.path("storage"));
 		let receiver = Identity::new(true);
-		for (answer, state) in [
-			(Some(Value::Boolean(true)), LXMessage::SENT),
-			(Some(Value::Array(vec![Value::from(0xF5)])), LXMessage::REJECTED),
-			(None, LXMessage::OUTBOUND),
+		for (outcome, state) in [
+			(CarriedUpload::Held, LXMessage::SENT),
+			(CarriedUpload::Refused(LXMPeer::ERROR_INVALID_STAMP), LXMessage::REJECTED),
+			(CarriedUpload::NotProved, LXMessage::OUTBOUND),
 		] {
-			let node = FakeNode::answering(vec![answer.clone()]);
-			let carrier = node.carrier(&[0xAA; 16], 0);
+			let node = FakeNode::ending(vec![outcome], vec![]);
+			let carrier = node.carrier(&[0xAA; 16]);
 			let (message, lxmf_data) = propagated_to(&receiver);
 			let pdata = message.propagation_packed.clone().unwrap();
 			let attempts = message.delivery_attempts;
@@ -7271,21 +7255,18 @@ mod propagation_carrier_tests {
 				let r = router.lock().unwrap();
 				let mut lxm = handle.lock().unwrap();
 				r.upload_via_carrier(&carrier, &handle, &mut lxm, pdata.clone(), "test");
-				assert_eq!(lxm.state, LXMessage::SENDING, "SENDING until the node answers");
+				assert_eq!(lxm.state, LXMessage::SENDING, "SENDING until the carrier says how it ended");
 			}
-			wait_until("the answer", || handle.lock().unwrap().state != LXMessage::SENDING);
+			wait_until("the outcome", || handle.lock().unwrap().state != LXMessage::SENDING);
 			let lxm = handle.lock().unwrap();
-			assert_eq!(lxm.state, state, "answer {answer:?}");
-			if answer.is_none() {
+			assert_eq!(lxm.state, state, "outcome {outcome:?}");
+			if outcome == CarriedUpload::NotProved {
 				assert_eq!(lxm.delivery_attempts, attempts + 1);
 				assert!(lxm.next_delivery_attempt.is_some_and(|t| t > now()), "the next attempt waits");
 			}
-			let requests = node.requests();
-			assert_eq!(requests.len(), 1);
-			assert_eq!(requests[0].0, "/propagation/upload");
-			let Value::Binary(sent) = &requests[0].1 else { panic!("the upload is msgpack bin: {:?}", requests[0].1) };
-			assert_eq!(sent, &pdata, "the propagation_packed an LXMF client uploads");
-			match read_value(&mut sent.as_slice()).unwrap() {
+			let uploads = node.uploads();
+			assert_eq!(uploads, vec![pdata.clone()], "the propagation_packed an LXMF client uploads, as it is");
+			match read_value(&mut uploads[0].as_slice()).unwrap() {
 				Value::Array(parts) => assert_eq!(parts[1], Value::Array(vec![Value::Binary(lxmf_data)])),
 				other => panic!("{other:?}"),
 			}
@@ -7293,8 +7274,8 @@ mod propagation_carrier_tests {
 	}
 
 	/// The message get goes as `/get` does — list, then fetch what is wanted,
-	/// then purge what was fetched — on the carrier's get path, and the
-	/// fetched message is taken in.
+	/// then purge what was fetched — by the carrier, and the fetched message
+	/// is taken in.
 	#[test]
 	fn the_message_get_goes_by_the_carrier() {
 		let tmp = TempDir::new("get");
@@ -7303,31 +7284,31 @@ mod propagation_carrier_tests {
 		router.lock().unwrap().register_delivery_identity(me.clone(), None, None).expect("register");
 		let (_, lxmf_data) = propagated_to(&me);
 		let transient_id = reticulum_rust::identity::full_hash(&lxmf_data);
-		let node = FakeNode::answering(vec![
+		let node = FakeNode::ending(vec![], vec![
 			Some(Value::Array(vec![Value::Binary(transient_id.clone())])),
 			Some(Value::Array(vec![Value::Binary(lxmf_data.clone())])),
 			Some(Value::Boolean(true)),
 		]);
 		{
 			let mut r = router.lock().unwrap();
-			r.set_propagation_carrier(Some(node.carrier(&[0xAB; 16], 0)));
+			r.set_propagation_carrier(Some(node.carrier(&[0xAB; 16])));
 			r.set_outbound_propagation_node(vec![0xAB; 16]).expect("node");
 			r.request_messages_from_propagation_node(me.clone(), None);
 			assert_eq!(r.propagation_transfer_state, LXMRouter::PR_REQUEST_SENT);
 		}
 		wait_until("the sync", || router.lock().unwrap().propagation_transfer_state == LXMRouter::PR_COMPLETE);
-		wait_until("the purge", || node.requests().len() == 3);
-		let requests = node.requests();
-		assert!(requests.iter().all(|(path, _)| path == "/propagation/get"), "{requests:?}");
-		assert_eq!(requests[0].1, Value::Array(vec![Value::Nil, Value::Nil]));
-		match &requests[1].1 {
+		wait_until("the purge", || node.gets().len() == 3);
+		let gets = node.gets();
+		assert_eq!(gets[0], Value::Array(vec![Value::Nil, Value::Nil]));
+		match &gets[1] {
 			Value::Array(parts) => {
 				assert_eq!(parts[0], Value::Array(vec![Value::Binary(transient_id.clone())]), "wants");
 				assert_eq!(parts[1], Value::Array(vec![]), "haves");
 			}
 			other => panic!("{other:?}"),
 		}
-		assert_eq!(requests[2].1, Value::Array(vec![Value::Nil, Value::Array(vec![Value::Binary(transient_id.clone())])]));
+		assert_eq!(gets[2], Value::Array(vec![Value::Nil, Value::Array(vec![Value::Binary(transient_id.clone())])]));
+		assert!(node.uploads().is_empty(), "a get uploads nothing");
 		assert!(router.lock().unwrap().has_message(&transient_id), "the fetched message was taken in");
 	}
 
@@ -7336,10 +7317,10 @@ mod propagation_carrier_tests {
 	fn an_unanswered_get_fails_the_sync() {
 		let tmp = TempDir::new("get_failed");
 		let router = router(&tmp.path("storage"));
-		let node = FakeNode::answering(vec![None]);
+		let node = FakeNode::ending(vec![], vec![None]);
 		{
 			let mut r = router.lock().unwrap();
-			r.set_propagation_carrier(Some(node.carrier(&[0xAC; 16], 0)));
+			r.set_propagation_carrier(Some(node.carrier(&[0xAC; 16])));
 			r.set_outbound_propagation_node(vec![0xAC; 16]).expect("node");
 			r.request_messages_from_propagation_node(Identity::new(true), None);
 		}
@@ -7347,18 +7328,19 @@ mod propagation_carrier_tests {
 	}
 
 	/// With a carrier no link to `lxmf.propagation` is opened, and the stamp
-	/// cost is the one the carrier's node announced.
+	/// cost is read as it is with none: from the node's `lxmf.propagation`
+	/// announce, of which none is known here.
 	#[test]
 	fn with_a_carrier_no_propagation_link_is_opened() {
 		let tmp = TempDir::new("no_link");
 		let router = router(&tmp.path("storage"));
 		let node_hash = vec![0xAD; 16];
 		let mut r = router.lock().unwrap();
-		r.set_propagation_carrier(Some(FakeNode::answering(vec![]).carrier(&node_hash, 12)));
+		r.set_propagation_carrier(Some(FakeNode::ending(vec![], vec![]).carrier(&node_hash)));
 		r.set_outbound_propagation_node(node_hash.clone()).expect("node");
 		r.open_persistent_propagation_link();
 		assert_eq!(AppLinks::status(&node_hash), rns_app_links::APP_LINK_NONE, "no link to lxmf.propagation");
-		assert_eq!(r.get_outbound_propagation_cost(), Some(12));
+		assert_eq!(r.get_outbound_propagation_cost(), None, "no announce of the node, no cost: as with no carrier");
 	}
 
 	/// A carrier reaches one node: with another outbound propagation node
@@ -7367,17 +7349,19 @@ mod propagation_carrier_tests {
 	fn a_carrier_serves_only_its_own_node() {
 		let tmp = TempDir::new("other_node");
 		let router = router(&tmp.path("storage"));
-		let node = FakeNode::answering(vec![Some(Value::Array(vec![]))]);
+		let node = FakeNode::ending(vec![], vec![Some(Value::Array(vec![]))]);
 		let mut r = router.lock().unwrap();
-		r.set_propagation_carrier(Some(node.carrier(&[0xAE; 16], 12)));
+		r.set_propagation_carrier(Some(node.carrier(&[0xAE; 16])));
 		r.set_outbound_propagation_node(vec![0xAF; 16]).expect("another node");
 		assert!(r.carrier().is_none());
 		r.request_messages_from_propagation_node(Identity::new(true), None);
 		drop(r);
 		std::thread::sleep(Duration::from_millis(50));
-		assert!(node.requests().is_empty(), "nothing went on the carrier");
+		assert!(node.gets().is_empty() && node.uploads().is_empty(), "nothing went on the carrier");
 		let mut r = router.lock().unwrap();
 		r.set_outbound_propagation_node(vec![0xAE; 16]).expect("its node");
 		assert!(r.carrier().is_some(), "used again once its node is the outbound one");
+		r.set_propagation_carrier(None);
+		assert!(r.carrier().is_none() && r.outbound_propagation_carrier.is_none(), "and removed with None");
 	}
 }
