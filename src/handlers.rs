@@ -7,7 +7,7 @@ use reticulum_rust::transport::{AnnounceHandler, AnnounceCallback};
 
 use crate::lx_message::LXMessage;
 use crate::display_name::announce_name_from_app_data;
-use crate::lxmf::{APP_NAME, pn_announce_data_is_valid, stamp_cost_from_app_data};
+use crate::lxmf::{APP_NAME, cost_from_value, pn_announce_data_is_valid, stamp_cost_from_app_data};
 use crate::lxm_router::LXMRouter;
 
 fn now() -> f64 {
@@ -107,9 +107,9 @@ pub fn propagation_announce_handler(router: Arc<Mutex<LXMRouter>>) -> AnnounceHa
 			let (stamp_cost, stamp_flex, peering_cost) = match &config[5] {
 				Value::Array(costs) if costs.len() >= 3 => {
 					(
-						costs[0].as_i64().unwrap_or(0) as i64,
-						costs[1].as_i64().unwrap_or(0) as i64,
-						costs[2].as_i64().unwrap_or(0) as i64,
+						cost_from_value(&costs[0]).unwrap_or(0),
+						cost_from_value(&costs[1]).unwrap_or(0),
+						cost_from_value(&costs[2]).unwrap_or(0),
 					)
 				}
 				_ => (0, 0, 0),
@@ -209,5 +209,42 @@ pub fn app_link_reconnect_handler(
 		aspect_filter: Some(aspect_filter),
 		receive_path_responses: true,
 		callback,
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::lxmf::announce_cost_tests::propagation_announce;
+	use reticulum_rust::identity::Identity;
+
+	struct TempDir(std::path::PathBuf);
+	impl Drop for TempDir {
+		fn drop(&mut self) {
+			let _ = std::fs::remove_dir_all(&self.0);
+		}
+	}
+
+	#[test]
+	fn a_node_announcing_fractional_costs_is_peered_at_them_rounded_up() {
+		let tmp = TempDir(std::env::temp_dir().join(format!("lxmf-handlers-costs-{}", std::process::id())));
+		let router = LXMRouter::new(
+			Some(Identity::new(true)), tmp.0.to_string_lossy().into_owned(), Some(true), None, None, None, None,
+			false, false, Vec::new(), None, false, 0, 0, 0, 0, LXMRouter::MAX_PEERING_COST, None,
+		)
+		.expect("router");
+		router.lock().unwrap().propagation_node = true;
+		let handler = propagation_announce_handler(router.clone());
+		let node = vec![0x5A; 16];
+		// Fractions in element 5, where LXMF 1.3.2 says they go after
+		// Reticulum 1.6.2, and a network stamp after the app_data.
+		let app_data = propagation_announce(vec![Value::F64(22.5), Value::F64(8.0), Value::F64(23.2)]);
+		(handler.callback)(&node, &Identity::new(true), &app_data, None, false);
+
+		let r = router.lock().unwrap();
+		let peer = r.peers.get(&node).expect("peered").lock().unwrap();
+		assert_eq!(peer.propagation_stamp_cost, Some(23));
+		assert_eq!(peer.propagation_stamp_cost_flexibility, Some(8));
+		assert_eq!(peer.peering_cost, Some(24));
 	}
 }

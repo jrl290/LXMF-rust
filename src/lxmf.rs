@@ -183,7 +183,7 @@ pub fn stamp_cost_from_app_data(app_data: Option<&[u8]>) -> Option<i64> {
 
 	if is_msgpack_list(data) {
 		if let Some(Value::Array(items)) = decode_msgpack_value(data) {
-			return items.get(1).and_then(value_to_i64);
+			return items.get(1).and_then(cost_from_value);
 		}
 		None
 	} else {
@@ -232,7 +232,7 @@ pub fn pn_stamp_cost_from_app_data(app_data: Option<&[u8]>) -> Option<i64> {
 		_ => return None,
 	};
 
-	stamp_costs.get(0).and_then(value_to_i64)
+	stamp_costs.get(0).and_then(cost_from_value)
 }
 
 pub fn pn_announce_data_is_valid(data: &[u8]) -> bool {
@@ -273,8 +273,9 @@ pub fn pn_announce_data_is_valid(data: &[u8]) -> bool {
 	}
 
 	// items[5]: stamp cost array. Only items[0] (the required stamp cost) needs to
-	// be a valid integer. items[1] (flexibility) and items[2] (peering cost) may
-	// be nil when the prop node hasn't configured them.
+	// be a cost: an integer or a fraction, as cost_from_value reads it. items[1]
+	// (flexibility) and items[2] (peering cost) may be nil when the prop node
+	// hasn't configured them.
 	let stamp_costs = match items.get(5) {
 		Some(Value::Array(values)) => values,
 		_ => return false,
@@ -284,7 +285,7 @@ pub fn pn_announce_data_is_valid(data: &[u8]) -> bool {
 		return false;
 	}
 
-	if value_to_i64(&stamp_costs[0]).is_none() {
+	if cost_from_value(&stamp_costs[0]).is_none() {
 		return false;
 	}
 
@@ -313,6 +314,20 @@ fn value_to_i64(value: &Value) -> Option<i64> {
 		Value::Integer(int) => int.as_i64().or_else(|| int.as_u64().map(|v| v as i64)),
 		_ => None,
 	}
+}
+
+/// A stamp cost in announce data: an integer as [`value_to_i64`] reads it, or
+/// a finite non-negative fraction rounded up, since a stamp of that many bits
+/// always meets the fractional cost. LXMF 1.3.2 announces its costs rounded
+/// up, and says the fractions take their place after Reticulum 1.6.2. `None`
+/// for anything else.
+pub(crate) fn cost_from_value(value: &Value) -> Option<i64> {
+	let cost = match *value {
+		Value::F64(cost) => cost,
+		Value::F32(cost) => f64::from(cost),
+		ref other => return value_to_i64(other),
+	};
+	(cost >= 0.0 && cost.ceil() < i64::MAX as f64).then(|| cost.ceil() as i64)
 }
 
 fn value_key_matches(value: &Value, target: u8) -> bool {
@@ -354,6 +369,76 @@ mod distro_flag_tests {
 		// The reference reads compression from the same list and ignores the flag.
 		assert_eq!(super::compression_support_from_app_data(Some(&distro)), Some(false));
 		assert_eq!(super::compression_support_from_app_data(Some(&both)), Some(true));
+	}
+}
+
+#[cfg(test)]
+pub(crate) mod announce_cost_tests {
+	use super::{cost_from_value, pn_announce_data_is_valid, pn_stamp_cost_from_app_data, stamp_cost_from_app_data};
+	use rmpv::Value;
+
+	fn pack(v: Value) -> Vec<u8> {
+		let mut buf = Vec::new();
+		rmpv::encode::write_value(&mut buf, &v).unwrap();
+		buf
+	}
+
+	/// The 18 bytes a Reticulum 1.6 sender appends to an announce's app_data:
+	/// 0xC1, flags, 14 bytes of stamp, then the fractional and the integer
+	/// part of a link cost.
+	fn network_stamp() -> Vec<u8> {
+		[&[0xC1, 0x00][..], &[0xAB; 14], &[0x80, 0x0C]].concat()
+	}
+
+	/// LXMF 1.3.2's propagation announce with `costs` as element 5 (element 7
+	/// holds the fractions), followed by a network stamp.
+	pub(crate) fn propagation_announce(costs: Vec<Value>) -> Vec<u8> {
+		let data = pack(Value::Array(vec![
+			Value::Boolean(false),
+			Value::from(1_700_000_000u64),
+			Value::Boolean(true),
+			Value::from(256),
+			Value::from(10240),
+			Value::Array(costs),
+			Value::Map(vec![(Value::from(0xFE), Value::from("lxmd")), (Value::from(0x00), Value::from("1.3.2"))]),
+			Value::Array(vec![Value::F64(22.5), Value::F64(8.0), Value::F64(23.2)]),
+		]));
+		[data, network_stamp()].concat()
+	}
+
+	#[test]
+	fn a_fractional_propagation_cost_is_read_rounded_up() {
+		let fractions = propagation_announce(vec![Value::F64(22.5), Value::F64(8.0), Value::F64(23.2)]);
+		assert!(pn_announce_data_is_valid(&fractions));
+		assert_eq!(pn_stamp_cost_from_app_data(Some(&fractions)), Some(23));
+		let rounded = propagation_announce(vec![Value::from(23), Value::from(8), Value::from(24)]);
+		assert!(pn_announce_data_is_valid(&rounded));
+		assert_eq!(pn_stamp_cost_from_app_data(Some(&rounded)), Some(23));
+		let negative = propagation_announce(vec![Value::F64(-1.5), Value::F64(8.0), Value::F64(23.2)]);
+		assert!(!pn_announce_data_is_valid(&negative));
+	}
+
+	#[test]
+	fn a_fractional_delivery_cost_is_read_rounded_up() {
+		// LXMF 1.3.2's lxmf.delivery announce: [name, cost rounded up, [SF_COMPRESSION], cost].
+		let delivery = |cost: Value| {
+			let data = pack(Value::Array(vec![Value::Binary(b"Alice".to_vec()), cost, Value::Array(vec![Value::from(0)]), Value::F64(22.5)]));
+			[data, network_stamp()].concat()
+		};
+		assert_eq!(stamp_cost_from_app_data(Some(&delivery(Value::from(23)))), Some(23));
+		assert_eq!(stamp_cost_from_app_data(Some(&delivery(Value::F64(22.5)))), Some(23));
+		assert_eq!(stamp_cost_from_app_data(Some(&delivery(Value::Nil))), None);
+	}
+
+	#[test]
+	fn a_cost_is_an_integer_or_a_finite_non_negative_fraction() {
+		assert_eq!(cost_from_value(&Value::from(8)), Some(8));
+		assert_eq!(cost_from_value(&Value::from(-1)), Some(-1), "an integer as value_to_i64 reads it");
+		assert_eq!(cost_from_value(&Value::F64(8.0)), Some(8));
+		assert_eq!(cost_from_value(&Value::F32(0.25)), Some(1));
+		for other in [Value::F64(-0.5), Value::F64(f64::NAN), Value::F64(f64::INFINITY), Value::Nil, Value::from("8")] {
+			assert_eq!(cost_from_value(&other), None, "{other:?}");
+		}
 	}
 }
 

@@ -214,9 +214,14 @@ pub fn decode_fields_bytes(fields_raw: &[u8]) -> NameField {
 	}
 }
 
-/// §2.2 / §5.1: the announce name in `lxmf.delivery` app_data — the first
-/// element of the 0.5.0+ list, or the whole of the original raw format —
-/// cleaned with the announce rules.
+/// The network stamp a Reticulum 1.6 sender appends to an announce's
+/// app_data: 18 bytes, the first of them 0xC1.
+const NETWORK_STAMP_LEN: usize = 18;
+const NETWORK_STAMP_MARKER: u8 = 0xC1;
+
+/// §2.2 / §5.1: the announce name in `lxmf.delivery` app_data, cleaned with
+/// the announce rules. It is the first element of the 0.5.0+ list, or the
+/// whole of the original raw format but for a network stamp at its end.
 pub fn announce_name_from_app_data(app_data: Option<&[u8]>) -> Option<String> {
 	let data = app_data.filter(|d| !d.is_empty())?;
 	if matches!(data.first(), Some(0x90..=0x9f) | Some(0xdc) | Some(0xdd)) {
@@ -229,7 +234,14 @@ pub fn announce_name_from_app_data(app_data: Option<&[u8]>) -> Option<String> {
 			_ => None,
 		}
 	} else {
-		clean_announce(data)
+		// Reticulum 1.5, like this stack, hands a Reticulum 1.6 sender's
+		// network stamp on as part of the app_data. The stamp starts with
+		// 0xC1, a byte that never occurs in UTF-8, so a real name is never cut.
+		let name = match data.len().checked_sub(NETWORK_STAMP_LEN) {
+			Some(end) if data[end] == NETWORK_STAMP_MARKER => &data[..end],
+			_ => data,
+		};
+		clean_announce(name)
 	}
 }
 
@@ -286,6 +298,20 @@ mod tests {
 		assert_eq!(announce_name_from_app_data(Some(b"Raw\tName")).as_deref(), Some("Raw Name"));
 		assert_eq!(announce_name_from_app_data(Some(b"")), None);
 		assert_eq!(announce_name_from_app_data(None), None);
+	}
+
+	#[test]
+	fn announce_name_leaves_out_a_network_stamp() {
+		// What a Reticulum 1.6 sender appends: 0xC1, flags, 14 bytes of stamp,
+		// then the fractional and the integer part of a link cost.
+		let stamp = [&[0xC1, 0x00][..], &[0xAB; 14], &[0x80, 0x0C]].concat();
+		let raw = [&b"Raw\tName"[..], &stamp].concat();
+		assert_eq!(announce_name_from_app_data(Some(&raw)).as_deref(), Some("Raw Name"));
+		let short = [&b"Bo"[..], &stamp].concat();
+		assert_eq!(announce_name_from_app_data(Some(&short)).as_deref(), Some("Bo"));
+		let list = [pack(&Value::Array(vec![Value::Binary(b"Alice".to_vec()), Value::Nil])), stamp.clone()].concat();
+		assert_eq!(announce_name_from_app_data(Some(&list)).as_deref(), Some("Alice"));
+		assert_eq!(announce_name_from_app_data(Some(&stamp)), None, "a stamp with no app_data before it");
 	}
 
 	#[test]

@@ -27,7 +27,7 @@ use reticulum_rust::{hexrep, log, prettyhexrep, prettytime, LOG_DEBUG, LOG_ERROR
 use crate::handlers::{delivery_announce_handler, propagation_announce_handler};
 use crate::lx_message::{LXMessage, mark_delivered_shared, link_packet_timed_out_shared, mark_propagated_shared, propagation_packet_timed_out_shared, request_prop_fallback_shared, transfer_progress_reporter};
 use crate::lx_stamper;
-use crate::lxmf::{pn_announce_data_is_valid, APP_NAME, FIELD_TICKET};
+use crate::lxmf::{cost_from_value, pn_announce_data_is_valid, APP_NAME, FIELD_TICKET};
 use crate::lxm_peer::LXMPeer;
 use crate::display_name;
 use crate::name_ledger::{self, NameLedger};
@@ -3495,7 +3495,7 @@ impl LXMRouter {
 				_ => None,
 			})
 			.and_then(|value| match value {
-				Value::Array(costs) => costs.get(0).and_then(|v| v.as_i64()).map(|v| v as u32),
+				Value::Array(costs) => costs.get(0).and_then(cost_from_value).map(|v| v as u32),
 				_ => None,
 			});
 
@@ -5381,9 +5381,9 @@ impl LXMRouter {
 									let sync_limit = config[4].as_f64().unwrap_or(0.0);
 									let (stamp_cost, stamp_flex, peering_cost) = match &config[5] {
 										Value::Array(costs) if costs.len() >= 3 => (
-											costs[0].as_i64().unwrap_or(0) as u32,
-											costs[1].as_i64().unwrap_or(0) as u32,
-											costs[2].as_i64().unwrap_or(0) as u32,
+											cost_from_value(&costs[0]).unwrap_or(0) as u32,
+											cost_from_value(&costs[1]).unwrap_or(0) as u32,
+											cost_from_value(&costs[2]).unwrap_or(0) as u32,
 										),
 										_ => (0, 0, 0),
 									};
@@ -7357,6 +7357,24 @@ mod propagation_carrier_tests {
 		assert_eq!(r.get_outbound_propagation_cost(), Some(8), "the carrier's cost");
 		r.set_propagation_carrier(None);
 		assert_eq!(r.get_outbound_propagation_cost(), None, "no carrier: the announce's, as before, and none is known");
+	}
+
+	/// Without a carrier an upload is stamped at the cost in the node's
+	/// announce. A fraction there, where LXMF 1.3.2 says element 5 will carry
+	/// it after Reticulum 1.6.2, is rounded up, and the network stamp after
+	/// the app_data is not read.
+	#[test]
+	fn a_fractional_cost_in_the_nodes_announce_is_rounded_up() {
+		use crate::lxmf::announce_cost_tests::propagation_announce;
+		let tmp = TempDir::new("fractional_cost");
+		let router = router(&tmp.path("storage"));
+		let node = Identity::new(true);
+		let node_hash = Destination::hash_from_name_and_identity("lxmf.propagation", Some(&node));
+		let app_data = propagation_announce(vec![Value::F64(22.5), Value::F64(8.0), Value::F64(23.2)]);
+		Identity::remember_destination(&node_hash, &node.get_public_key().unwrap(), Some(app_data)).unwrap();
+		let mut r = router.lock().unwrap();
+		r.outbound_propagation_node = Some(node_hash);
+		assert_eq!(r.get_outbound_propagation_cost(), Some(23));
 	}
 
 	/// The router stamps a carried upload at the carrier's cost: the message
