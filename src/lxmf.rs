@@ -322,12 +322,27 @@ fn value_to_i64(value: &Value) -> Option<i64> {
 /// up, and says the fractions take their place after Reticulum 1.6.2. `None`
 /// for anything else.
 pub(crate) fn cost_from_value(value: &Value) -> Option<i64> {
-	let cost = match *value {
-		Value::F64(cost) => cost,
-		Value::F32(cost) => f64::from(cost),
+	whole_from_value(value, f64::ceil)
+}
+
+/// The stamp cost flexibility in a propagation announce, read as
+/// [`cost_from_value`] reads a cost but with a fraction rounded down. A node
+/// takes a stamp worth at least its cost less its flexibility, both as
+/// fractions, and the cost rounded up less the flexibility rounded down never
+/// asks for less than that.
+pub(crate) fn flexibility_from_value(value: &Value) -> Option<i64> {
+	whole_from_value(value, f64::floor)
+}
+
+/// An integer as [`value_to_i64`] reads it, or a finite non-negative fraction
+/// made whole by `round`.
+fn whole_from_value(value: &Value, round: fn(f64) -> f64) -> Option<i64> {
+	let number = match *value {
+		Value::F64(number) => number,
+		Value::F32(number) => f64::from(number),
 		ref other => return value_to_i64(other),
 	};
-	(cost >= 0.0 && cost.ceil() < i64::MAX as f64).then(|| cost.ceil() as i64)
+	(number >= 0.0 && round(number) < i64::MAX as f64).then(|| round(number) as i64)
 }
 
 fn value_key_matches(value: &Value, target: u8) -> bool {
@@ -374,7 +389,7 @@ mod distro_flag_tests {
 
 #[cfg(test)]
 pub(crate) mod announce_cost_tests {
-	use super::{cost_from_value, pn_announce_data_is_valid, pn_stamp_cost_from_app_data, stamp_cost_from_app_data};
+	use super::{cost_from_value, flexibility_from_value, pn_announce_data_is_valid, pn_stamp_cost_from_app_data, stamp_cost_from_app_data};
 	use rmpv::Value;
 
 	fn pack(v: Value) -> Vec<u8> {
@@ -401,20 +416,20 @@ pub(crate) mod announce_cost_tests {
 			Value::from(10240),
 			Value::Array(costs),
 			Value::Map(vec![(Value::from(0xFE), Value::from("lxmd")), (Value::from(0x00), Value::from("1.3.2"))]),
-			Value::Array(vec![Value::F64(22.5), Value::F64(8.0), Value::F64(23.2)]),
+			Value::Array(vec![Value::F64(22.5), Value::F64(8.3), Value::F64(23.2)]),
 		]));
 		[data, network_stamp()].concat()
 	}
 
 	#[test]
 	fn a_fractional_propagation_cost_is_read_rounded_up() {
-		let fractions = propagation_announce(vec![Value::F64(22.5), Value::F64(8.0), Value::F64(23.2)]);
+		let fractions = propagation_announce(vec![Value::F64(22.5), Value::F64(8.3), Value::F64(23.2)]);
 		assert!(pn_announce_data_is_valid(&fractions));
 		assert_eq!(pn_stamp_cost_from_app_data(Some(&fractions)), Some(23));
-		let rounded = propagation_announce(vec![Value::from(23), Value::from(8), Value::from(24)]);
+		let rounded = propagation_announce(vec![Value::from(23), Value::from(9), Value::from(24)]);
 		assert!(pn_announce_data_is_valid(&rounded));
 		assert_eq!(pn_stamp_cost_from_app_data(Some(&rounded)), Some(23));
-		let negative = propagation_announce(vec![Value::F64(-1.5), Value::F64(8.0), Value::F64(23.2)]);
+		let negative = propagation_announce(vec![Value::F64(-1.5), Value::F64(8.3), Value::F64(23.2)]);
 		assert!(!pn_announce_data_is_valid(&negative));
 	}
 
@@ -438,6 +453,20 @@ pub(crate) mod announce_cost_tests {
 		assert_eq!(cost_from_value(&Value::F32(0.25)), Some(1));
 		for other in [Value::F64(-0.5), Value::F64(f64::NAN), Value::F64(f64::INFINITY), Value::Nil, Value::from("8")] {
 			assert_eq!(cost_from_value(&other), None, "{other:?}");
+		}
+	}
+
+	/// A node takes a stamp worth at least its cost less its flexibility, as
+	/// fractions: 22.5 less 8.3 is 14.2, so 23 less 9 would fall short.
+	#[test]
+	fn a_flexibility_fraction_is_rounded_down() {
+		assert_eq!(flexibility_from_value(&Value::F64(8.3)), Some(8));
+		assert_eq!(cost_from_value(&Value::F64(22.5)).unwrap() - flexibility_from_value(&Value::F64(8.3)).unwrap(), 15);
+		assert_eq!(flexibility_from_value(&Value::from(3)), Some(3));
+		assert_eq!(flexibility_from_value(&Value::F64(8.0)), Some(8));
+		assert_eq!(flexibility_from_value(&Value::F32(0.75)), Some(0));
+		for other in [Value::F64(-0.5), Value::F64(f64::NAN), Value::F64(f64::INFINITY), Value::Nil] {
+			assert_eq!(flexibility_from_value(&other), None, "{other:?}");
 		}
 	}
 }
