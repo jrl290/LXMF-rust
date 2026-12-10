@@ -11,6 +11,8 @@ pub mod lxm_peer;
 pub mod lxm_router;
 pub mod msgpack_keys;
 pub mod name_ledger;
+pub mod peer_store;
+pub mod state_store;
 pub mod retichat_field;
 pub mod utilities;
 pub mod version;

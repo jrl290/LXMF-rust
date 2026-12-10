@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::sync::{Arc, Mutex, Weak, mpsc};
@@ -269,6 +270,8 @@ pub struct LXMRouter {
 	pub cost_file_lock: Mutex<()>,
 	pub ticket_file_lock: Mutex<()>,
 	pub stamp_gen_lock: Mutex<()>,
+	pub(crate) state_store: Mutex<Option<crate::state_store::StateStore>>,
+	pub(crate) peer_store: Mutex<Option<crate::peer_store::PeerStore>>,
 	pub exit_handler_running: bool,
 
 	pub identity: Identity,
@@ -519,6 +522,8 @@ impl LXMRouter {
 			cost_file_lock: Mutex::new(()),
 			ticket_file_lock: Mutex::new(()),
 			stamp_gen_lock: Mutex::new(()),
+			state_store: Mutex::new(None),
+			peer_store: Mutex::new(None),
 			exit_handler_running: false,
 			identity,
 			propagation_destination,
@@ -688,10 +693,20 @@ impl LXMRouter {
 				false,
 				false,
 			);
-			self.outbound_stamp_costs.insert(destination_hash.to_vec(), (now(), cost));
-			self.save_outbound_stamp_costs();
+			let ts = now();
+			self.outbound_stamp_costs.insert(destination_hash.to_vec(), (ts, cost));
+			if let Ok(guard) = self.state_store.lock() {
+				if let Some(store) = guard.as_ref() {
+					store.update_stamp_cost(destination_hash, ts, Some(cost));
+				}
+			}
 		} else {
 			self.outbound_stamp_costs.remove(destination_hash);
+			if let Ok(guard) = self.state_store.lock() {
+				if let Some(store) = guard.as_ref() {
+					store.remove_stamp_cost(destination_hash);
+				}
+			}
 		}
 	}
 
@@ -988,10 +1003,31 @@ impl LXMRouter {
 		);
 
 		log("Rebuilding peer synchronisation states...", LOG_NOTICE, false, false);
+		let peer_db_path = PathBuf::from(&self.storagepath).join(crate::peer_store::DB_FILE);
+		if let Ok(store) = crate::peer_store::PeerStore::open(peer_db_path) {
+			let stored_peers = store.load_all();
+			if let Ok(mut guard) = self.peer_store.lock() {
+				*guard = Some(store);
+			}
+			for sp in stored_peers {
+				if let Some(router_weak) = self.self_handle.clone() {
+					if let Ok(peer) = LXMPeer::from_stored_parts(&sp.record, sp.handled_ids, sp.unhandled_ids, router_weak) {
+						if self.static_peers.contains(&peer.destination_hash) && peer.last_heard == 0.0 {
+							Transport::request_path(&peer.destination_hash, None, None, None, None);
+						}
+						if peer.identity.is_some() {
+							let dest_hash = peer.destination_hash.clone();
+							self.peers.insert(dest_hash, Arc::new(Mutex::new(peer)));
+						}
+					}
+				}
+			}
+		}
 		let peers_storage_path = format!("{}/peers", self.storagepath);
 		if let Ok(peers_data) = fs::read(&peers_storage_path) {
 			if !peers_data.is_empty() {
 				if let Ok(serialised_peers) = rmp_serde::from_slice::<Vec<Vec<u8>>>(&peers_data) {
+					let mut imported = 0usize;
 					for peer_bytes in serialised_peers.into_iter() {
 						if let Some(router_weak) = self.self_handle.clone() {
 							if let Ok(peer) = LXMPeer::from_bytes(&peer_bytes, router_weak) {
@@ -1000,19 +1036,18 @@ impl LXMRouter {
 								}
 								if peer.identity.is_some() {
 									let dest_hash = peer.destination_hash.clone();
-									let peer_arc = Arc::new(Mutex::new(peer));
-									self.peers.insert(dest_hash, peer_arc);
+									self.peers.entry(dest_hash).or_insert_with(|| Arc::new(Mutex::new(peer)));
+									imported += 1;
 								}
 							}
 						}
 					}
+					if imported > 0 {
+						self.save_peers();
+						let _ = fs::rename(&peers_storage_path, format!("{}.imported", peers_storage_path));
+					}
 				} else {
-					log(
-						format!("Could not load propagation node peering data from {}", peers_storage_path),
-						LOG_ERROR,
-						false,
-						false,
-					);
+					log(format!("Could not load propagation node peering data from {}", peers_storage_path), LOG_ERROR, false, false);
 				}
 			}
 		}
@@ -2575,6 +2610,7 @@ impl LXMRouter {
 
 		if self.processing_count.is_multiple_of(Self::JOB_STORE_INTERVAL) && self.propagation_node {
 			self.clean_message_store();
+			self.save_peers();
 		}
 
 		if self.processing_count.is_multiple_of(Self::JOB_PEERINGEST_INTERVAL) && self.propagation_node {
@@ -2594,74 +2630,26 @@ impl LXMRouter {
 	}
 
 	fn load_cached_state(&mut self) {
-		let deliveries_path = format!("{}/local_deliveries", self.storagepath);
-		if let Ok(data) = fs::read(&deliveries_path) {
-			if let Ok(map) = rmp_serde::from_slice::<HashMap<Vec<u8>, f64>>(&data) {
-				self.locally_delivered_transient_ids = map;
-			} else {
-				log(
-					"Invalid data format for loaded locally delivered transient IDs, recreating",
-					LOG_ERROR,
-					false,
-					false,
-				);
-				self.locally_delivered_transient_ids = HashMap::new();
+		let storage_dir = PathBuf::from(&self.storagepath);
+		let db_path = storage_dir.join(crate::state_store::DB_FILE);
+		match crate::state_store::StateStore::open(db_path) {
+			Ok(mut store) => {
+				store.import_legacy_files(&storage_dir);
+				self.locally_delivered_transient_ids = store.load_delivered_transient_ids();
+				self.locally_processed_transient_ids = store.load_processed_transient_ids();
+				self.outbound_stamp_costs = store.load_stamp_costs();
+				self.available_tickets = store.load_available_tickets();
+				if let Ok(mut guard) = self.state_store.lock() {
+					*guard = Some(store);
+				}
+			}
+			Err(e) => {
+				log(format!("Could not open LXMF SQLite state.db ({}), falling back to memory", e), LOG_ERROR, false, false);
 			}
 		}
-
-		let processed_path = format!("{}/locally_processed", self.storagepath);
-		if let Ok(data) = fs::read(&processed_path) {
-			if let Ok(map) = rmp_serde::from_slice::<HashMap<Vec<u8>, f64>>(&data) {
-				self.locally_processed_transient_ids = map;
-			} else {
-				log(
-					"Invalid data format for loaded locally processed transient IDs, recreating",
-					LOG_ERROR,
-					false,
-					false,
-				);
-				self.locally_processed_transient_ids = HashMap::new();
-			}
-		}
-
 		self.clean_transient_id_caches();
-
-		let stamp_costs_path = format!("{}/outbound_stamp_costs", self.storagepath);
-		if let Ok(data) = fs::read(&stamp_costs_path) {
-			match rmp_serde::from_slice::<HashMap<Vec<u8>, (f64, f64)>>(&data) {
-				Ok(map) => {
-					self.outbound_stamp_costs = map;
-				}
-				Err(_e) => {
-					log(
-						"Invalid data format for loaded outbound stamp costs, recreating",
-						LOG_ERROR,
-						false,
-						false,
-					);
-					self.outbound_stamp_costs = HashMap::new();
-				}
-			}
-			self.clean_outbound_stamp_costs();
-			self.save_outbound_stamp_costs();
-		}
-
-		let tickets_path = format!("{}/available_tickets", self.storagepath);
-		if let Ok(data) = fs::read(&tickets_path) {
-			if let Ok(tickets) = rmp_serde::from_slice::<AvailableTickets>(&data) {
-				self.available_tickets = tickets;
-			} else {
-				log(
-					"Invalid data format for loaded available tickets, recreating",
-					LOG_ERROR,
-					false,
-					false,
-				);
-				self.available_tickets = AvailableTickets::default();
-			}
-			self.clean_available_tickets();
-			self.save_available_tickets();
-		}
+		self.clean_outbound_stamp_costs();
+		self.clean_available_tickets();
 	}
 
 	fn clean_links(&mut self) {
@@ -2750,12 +2738,25 @@ impl LXMRouter {
 		}
 		for transient_id in removed {
 			self.locally_processed_transient_ids.remove(&transient_id);
+		if let Ok(guard) = self.state_store.lock() {
+			if let Some(store) = guard.as_ref() {
+				store.remove_locally_processed(&transient_id);
+			}
+		}
 			log(
 				format!("Cleaned {} from locally processed cache", prettyhexrep(&transient_id)),
 				LOG_DEBUG,
 				false,
 				false,
 			);
+		}
+		if let Ok(guard) = self.state_store.lock() {
+			if let Some(store) = guard.as_ref() {
+				let cutoff = now_ts - Self::MESSAGE_EXPIRY * 6.0;
+				if store.cull_delivered(cutoff) > 0 || store.cull_processed(cutoff) > 0 {
+					store.incremental_vacuum();
+				}
+			}
 		}
 	}
 
@@ -2816,6 +2817,11 @@ impl LXMRouter {
 		let mut removed_count = 0u64;
 		for (transient_id, filepath) in removed {
 			self.propagation_entries.remove(&transient_id);
+			if let Ok(guard) = self.peer_store.lock() {
+				if let Some(store) = guard.as_ref() {
+					store.prune_transient_id(&transient_id);
+				}
+			}
 			if fs::remove_file(&filepath).is_ok() {
 				removed_count += 1;
 			}
@@ -2845,6 +2851,11 @@ impl LXMRouter {
 					}
 					let _ = fs::remove_file(&entry.filepath);
 					self.propagation_entries.remove(&transient_id);
+			if let Ok(guard) = self.peer_store.lock() {
+				if let Some(store) = guard.as_ref() {
+					store.prune_transient_id(&transient_id);
+				}
+			}
 					bytes_cleaned += entry.size as u64;
 				}
 			}
@@ -2861,6 +2872,13 @@ impl LXMRouter {
 		}
 		for destination_hash in expired {
 			self.outbound_stamp_costs.remove(&destination_hash);
+		}
+		if let Ok(guard) = self.state_store.lock() {
+			if let Some(store) = guard.as_ref() {
+				if store.cull_stamp_costs(now_ts - Self::STAMP_COST_EXPIRY) > 0 {
+					store.incremental_vacuum();
+				}
+			}
 		}
 	}
 
@@ -2895,6 +2913,13 @@ impl LXMRouter {
 				}
 			}
 		}
+		if let Ok(guard) = self.state_store.lock() {
+			if let Some(store) = guard.as_ref() {
+				if store.cull_tickets_outbound(now_ts) > 0 || store.cull_tickets_inbound(now_ts - LXMessage::TICKET_GRACE as f64) > 0 {
+					store.incremental_vacuum();
+				}
+			}
+		}
 	}
 
 	/// Written whole to a temporary file and moved into place, as
@@ -2902,27 +2927,34 @@ impl LXMRouter {
 	/// mid-write leaves the last copy, never a torn one, which
 	/// `load_cached_state` would replace with an empty cache.
 	pub(crate) fn save_locally_delivered_transient_ids(&self) {
-		if self.locally_delivered_transient_ids.is_empty() {
-			return;
-		}
-		if let Ok(data) = rmp_serde::to_vec(&self.locally_delivered_transient_ids) {
-			let _ = fs::create_dir_all(&self.storagepath);
-			let path = format!("{}/local_deliveries", self.storagepath);
-			let temp = format!("{}.tmp.{}", path, now());
-			if fs::write(&temp, data).and_then(|_| fs::rename(&temp, &path)).is_err() {
-				let _ = fs::remove_file(&temp);
+		if let Ok(mut guard) = self.state_store.lock() {
+			if let Some(store) = guard.as_mut() {
+				let _ = store.sync_delivered_transient_ids(&self.locally_delivered_transient_ids);
 			}
 		}
 	}
 
 	#[allow(dead_code)]
 	fn save_locally_processed_transient_ids(&self) {
-		if self.locally_processed_transient_ids.is_empty() {
-			return;
+		if let Ok(mut guard) = self.state_store.lock() {
+			if let Some(store) = guard.as_mut() {
+				let _ = store.sync_processed_transient_ids(&self.locally_processed_transient_ids);
+			}
 		}
-		if let Ok(data) = rmp_serde::to_vec(&self.locally_processed_transient_ids) {
-			let _ = fs::create_dir_all(&self.storagepath);
-			let _ = fs::write(format!("{}/locally_processed", self.storagepath), data);
+	}
+
+	pub fn save_peers(&self) {
+		let Ok(mut guard) = self.peer_store.lock() else { return };
+		let Some(store) = guard.as_mut() else { return };
+		let ts = now();
+		for (dest_hash, peer_arc) in &self.peers {
+			if let Ok(mut peer) = peer_arc.lock() {
+				if let Ok(record) = peer.to_record_bytes() {
+					let handled = peer.handled_messages(self);
+					let unhandled = peer.unhandled_messages(self);
+					let _ = store.save_peer_snapshot(dest_hash, &record, ts, &handled, &unhandled);
+				}
+			}
 		}
 	}
 
@@ -3611,9 +3643,10 @@ impl LXMRouter {
 			Ok(guard) => guard,
 			Err(_) => return,
 		};
-		if let Ok(data) = rmp_serde::to_vec(&self.outbound_stamp_costs) {
-			let _ = fs::create_dir_all(&self.storagepath);
-			let _ = fs::write(format!("{}/outbound_stamp_costs", self.storagepath), data);
+		if let Ok(mut guard) = self.state_store.lock() {
+			if let Some(store) = guard.as_mut() {
+				let _ = store.sync_stamp_costs(&self.outbound_stamp_costs);
+			}
 		}
 	}
 
@@ -3622,9 +3655,10 @@ impl LXMRouter {
 			Ok(guard) => guard,
 			Err(_) => return,
 		};
-		if let Ok(data) = rmp_serde::to_vec(&self.available_tickets) {
-			let _ = fs::create_dir_all(&self.storagepath);
-			let _ = fs::write(format!("{}/available_tickets", self.storagepath), data);
+		if let Ok(mut guard) = self.state_store.lock() {
+			if let Some(store) = guard.as_mut() {
+				let _ = store.sync_available_tickets(&self.available_tickets);
+			}
 		}
 	}
 
@@ -4216,7 +4250,13 @@ impl LXMRouter {
 					log("Ignored duplicate message", LOG_DEBUG, false, false);
 					return false;
 				} else {
-					self.locally_delivered_transient_ids.insert(hash.clone(), now());
+					let ts = now();
+					self.locally_delivered_transient_ids.insert(hash.clone(), ts);
+					if let Ok(guard) = self.state_store.lock() {
+						if let Some(store) = guard.as_ref() {
+							store.mark_locally_delivered(hash, ts);
+						}
+					}
 				}
 			}
 		}
@@ -5216,6 +5256,11 @@ impl LXMRouter {
 			self.delivery_destinations.keys().map(|k| hexrep(k, false)).collect::<Vec<_>>().join(", ")
 		), LOG_NOTICE, false, false);
 		self.locally_processed_transient_ids.insert(transient_id.clone(), received);
+		if let Ok(guard) = self.state_store.lock() {
+			if let Some(store) = guard.as_ref() {
+				store.mark_locally_processed(&transient_id, received);
+			}
+		}
 
 		let (decrypted, ratchet_id, destination_type, had_local_destination) = if let Some(delivery_destination) = self.delivery_destinations.get_mut(&destination_hash) {
 			let encrypted = &lxmf_data[LXMessage::DESTINATION_LENGTH..];
@@ -5255,7 +5300,13 @@ impl LXMRouter {
 				allow_duplicate,
 				Some(transient_id.clone()),
 			);
-			self.locally_delivered_transient_ids.insert(transient_id.clone(), now());
+			let ts = now();
+			self.locally_delivered_transient_ids.insert(transient_id.clone(), ts);
+			if let Ok(guard) = self.state_store.lock() {
+				if let Some(store) = guard.as_ref() {
+					store.mark_locally_delivered(&transient_id, ts);
+				}
+			}
 			let _ = signal_local_delivery;
 			return true;
 		}
@@ -5713,6 +5764,11 @@ impl LXMRouter {
 						if entry.destination_hash == remote_destination.hash {
 							let filepath = entry.filepath.clone();
 							self.propagation_entries.remove(&transient_id);
+			if let Ok(guard) = self.peer_store.lock() {
+				if let Some(store) = guard.as_ref() {
+					store.prune_transient_id(&transient_id);
+				}
+			}
 							let _ = fs::remove_file(filepath);
 						}
 					}
@@ -6570,22 +6626,34 @@ mod display_name_router_tests {
 mod ratchet_mirror_router_tests {
 	use super::*;
 
-	struct TempDir(std::path::PathBuf);
+	static RATCHET_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+	struct TempDir {
+		path: std::path::PathBuf,
+		prev_stamp_dests: bool,
+		_lock: std::sync::MutexGuard<'static, ()>,
+	}
 	impl TempDir {
 		fn new(label: &str) -> Self {
+			let lock = RATCHET_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+			let prev_stamp_dests = Transport::stamp_destinations();
+			// Disable slow cost-25 background destination stamp mining so ratchet
+			// mirror tests observe immediate announce/path-response rotation.
+			Transport::set_stamp_destinations(false);
 			let mut bytes = [0u8; 8];
 			rand::thread_rng().fill(&mut bytes);
 			let dir = std::env::temp_dir().join(format!("lxmf-router-ratchets-{label}-{}", hexrep(&bytes, false)));
 			std::fs::create_dir_all(&dir).expect("temp dir");
-			TempDir(dir)
+			TempDir { path: dir, prev_stamp_dests, _lock: lock }
 		}
 		fn path(&self, name: &str) -> String {
-			self.0.join(name).to_string_lossy().into_owned()
+			self.path.join(name).to_string_lossy().into_owned()
 		}
 	}
 	impl Drop for TempDir {
 		fn drop(&mut self) {
-			let _ = std::fs::remove_dir_all(&self.0);
+			Transport::set_stamp_destinations(self.prev_stamp_dests);
+			let _ = std::fs::remove_dir_all(&self.path);
 		}
 	}
 

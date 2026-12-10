@@ -177,6 +177,47 @@ impl LXMPeer {
 		Ok(peer)
 	}
 
+	pub fn from_stored_parts(
+		record_bytes: &[u8],
+		handled_ids: Vec<Vec<u8>>,
+		unhandled_ids: Vec<Vec<u8>>,
+		router: Weak<Mutex<LXMRouter>>,
+	) -> Result<Self, String> {
+		let mut state: LXMPeerState = from_slice(record_bytes).map_err(|e| e.to_string())?;
+		state.handled_ids = handled_ids;
+		state.unhandled_ids = unhandled_ids;
+		let combined = to_vec_named(&state).map_err(|e| e.to_string())?;
+		Self::from_bytes(&combined, router)
+	}
+
+	pub fn to_record_bytes(&self) -> Result<Vec<u8>, String> {
+		let state = LXMPeerState {
+			peering_timebase: self.peering_timebase,
+			alive: self.alive,
+			last_heard: self.last_heard,
+			link_establishment_rate: Some(self.link_establishment_rate),
+			sync_transfer_rate: Some(self.sync_transfer_rate),
+			propagation_transfer_limit: self.propagation_transfer_limit,
+			propagation_sync_limit: self.propagation_sync_limit,
+			propagation_stamp_cost: self.propagation_stamp_cost,
+			propagation_stamp_cost_flexibility: self.propagation_stamp_cost_flexibility,
+			peering_cost: self.peering_cost,
+			sync_strategy: Some(self.sync_strategy),
+			offered: Some(self.offered),
+			outgoing: Some(self.outgoing),
+			incoming: Some(self.incoming),
+			rx_bytes: Some(self.rx_bytes),
+			tx_bytes: Some(self.tx_bytes),
+			last_sync_attempt: Some(self.last_sync_attempt),
+			peering_key: self.peering_key.clone(),
+			metadata: self.metadata.clone(),
+			destination_hash: self.destination_hash.clone(),
+			handled_ids: Vec::new(),
+			unhandled_ids: Vec::new(),
+		};
+		to_vec_named(&state).map_err(|e| e.to_string())
+	}
+
 	pub fn to_bytes(&mut self, router: &LXMRouter) -> Result<Vec<u8>, String> {
 		let handled_ids = self.handled_messages(router);
 		let unhandled_ids = self.unhandled_messages(router);
