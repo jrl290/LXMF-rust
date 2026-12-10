@@ -129,10 +129,10 @@ pub fn router_create(
         None,            // max_peers
         false,           // from_static_only
         0,               // sync_strategy
-        0,               // propagation_cost
-        0,               // propagation_cost_flexibility
-        0,               // peering_cost
-        0,               // max_peering_cost
+        0.0,             // propagation_cost
+        0.0,             // propagation_cost_flexibility
+        0.0,             // peering_cost
+        0.0,             // max_peering_cost
         None,            // name
     )?;
 
@@ -151,7 +151,7 @@ pub fn router_register_delivery(
     router_handle: u64,
     identity_handle: u64,
     display_name: Option<&str>,
-    stamp_cost: Option<u32>,
+    stamp_cost: Option<f64>,
 ) -> Result<u64, String> {
     let router: Arc<Mutex<LXMRouter>> = get_handle(router_handle)
         .ok_or_else(|| "invalid router handle".to_string())?;
@@ -440,7 +440,7 @@ pub fn message_create(
     let desired = method;
 
     // Build source Destination with the identity (needed for signing during pack)
-    reticulum_rust::log(&format!(
+    reticulum_rust::log(format!(
         "message_create: looking up identity handle={}, handle_count={}",
         source_identity_handle,
         reticulum_rust::ffi::handle_count(),
@@ -1400,5 +1400,34 @@ mod retichat_field_setter_tests {
         assert!(message_set_image(handle, "png", &[]).is_err(), "no data");
         assert!(message_set_image(0, "png", &[1]).is_err(), "invalid handle");
         assert_eq!(fields_bytes(&arc), before, "refusals change nothing");
+    }
+}
+
+/// LXMF 1.3.2: set fractional inbound stamp cost (`f64`) on a delivery destination.
+pub fn router_set_inbound_stamp_cost(
+    router_handle: u64,
+    dest_hash: &[u8],
+    stamp_cost: Option<f64>,
+) -> Result<bool, String> {
+    let router: Arc<Mutex<LXMRouter>> = get_handle(router_handle)
+        .ok_or_else(|| "invalid router handle".to_string())?;
+    let mut guard = router.lock().map_err(|_| "router lock poisoned".to_string())?;
+    Ok(guard.set_inbound_stamp_cost(dest_hash, stamp_cost))
+}
+
+/// LXMF 1.3.2: set RNS 1.6.2 destination stamp value (`f64`) on a delivery destination.
+pub fn router_set_delivery_stamp_value(
+    router_handle: u64,
+    dest_hash: &[u8],
+    stamp_value: f64,
+) -> Result<bool, String> {
+    let router: Arc<Mutex<LXMRouter>> = get_handle(router_handle)
+        .ok_or_else(|| "invalid router handle".to_string())?;
+    let mut guard = router.lock().map_err(|_| "router lock poisoned".to_string())?;
+    if let Some(dest) = guard.delivery_destinations.get_mut(dest_hash) {
+        dest.set_value(stamp_value);
+        Ok(true)
+    } else {
+        Ok(false)
     }
 }

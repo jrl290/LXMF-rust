@@ -27,7 +27,7 @@ fn vectors() -> Json {
 
 fn hex(s: &str) -> Vec<u8> {
 	let s: String = s.split_whitespace().collect();
-	assert!(s.len() % 2 == 0, "odd hex {s}");
+	assert!(s.len().is_multiple_of(2), "odd hex {s}");
 	(0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).expect("hex")).collect()
 }
 
@@ -107,7 +107,7 @@ fn the_stamp_is_valid_at_the_pinned_cost() {
 	let lxmf_data = bytes(&x.v, "lxmf_data_hex");
 	assert_eq!(lxmf_data, [x.sealed.clone(), x.stamp.clone()].concat());
 	let cost = x.v["stamp_cost"].as_u64().unwrap() as u32;
-	let (transient_id, lxm_data, value, stamp) = validate_pn_stamp(&lxmf_data, cost).expect("valid stamp");
+	let (transient_id, lxm_data, value, stamp) = validate_pn_stamp(&lxmf_data, f64::from(cost)).expect("valid stamp");
 	assert_eq!(transient_id, x.transient_id.to_vec());
 	assert_eq!(lxm_data, x.sealed);
 	assert_eq!(stamp, x.stamp);

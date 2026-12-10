@@ -229,7 +229,7 @@ pub fn set_entry(fields: &mut Value, key: u8, value: Value) {
 	entries.retain(|(k, _)| !key_is(k, key));
 	let insert_at = entries
 		.iter()
-		.position(|(k, _)| int_key(k).map_or(false, |k| k > key as u64))
+		.position(|(k, _)| int_key(k).is_some_and(|k| k > key as u64))
 		.unwrap_or(entries.len());
 	entries.insert(insert_at, (Value::from(key), value));
 }
@@ -340,7 +340,7 @@ mod tests {
 			assert_eq!(*field as usize, 0xA0 + i);
 			assert_eq!(*t, if *key == RF_GROUP_RELAY_DONE { EntryType::Bool } else { EntryType::Str });
 		}
-		assert!(!GROUP_ENTRIES_IN_RETICHAT_FIELD, "the switch is around 2026-10-26, not before");
+		const { assert!(!GROUP_ENTRIES_IN_RETICHAT_FIELD, "the switch is around 2026-10-26, not before"); }
 	}
 
 	/// §2.1: `{0xD1: {key: value}}` with one-byte keys, never bin-wrapped.

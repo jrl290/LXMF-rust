@@ -115,11 +115,7 @@ fn main() -> Result<(), String> {
         true
     };
 
-    let autopeer = if has_flag(&args, "--no-autopeer") {
-        false
-    } else {
-        true
-    };
+    let autopeer = !has_flag(&args, "--no-autopeer");
 
     let autopeer_maxdepth: u8 = arg_value(&args, "--autopeer-maxdepth")
         .and_then(|s| s.parse().ok())
@@ -130,19 +126,19 @@ fn main() -> Result<(), String> {
         .or_else(|| env::var("LXMD_STORAGE_LIMIT_MB").ok().and_then(|s| s.parse().ok()))
         .unwrap_or(500);
 
-    let stamp_cost: u32 = arg_value(&args, "--stamp-cost")
+    let stamp_cost: f64 = arg_value(&args, "--stamp-cost")
         .and_then(|s| s.parse().ok())
         .unwrap_or(LXMRouter::PROPAGATION_COST);
 
-    let stamp_flexibility: u32 = arg_value(&args, "--stamp-flexibility")
+    let stamp_flexibility: f64 = arg_value(&args, "--stamp-flexibility")
         .and_then(|s| s.parse().ok())
         .unwrap_or(LXMRouter::PROPAGATION_COST_FLEX);
 
-    let peering_cost: u32 = arg_value(&args, "--peering-cost")
+    let peering_cost: f64 = arg_value(&args, "--peering-cost")
         .and_then(|s| s.parse().ok())
         .unwrap_or(LXMRouter::PEERING_COST);
 
-    let max_peering_cost: u32 = arg_value(&args, "--max-peering-cost")
+    let max_peering_cost: f64 = arg_value(&args, "--max-peering-cost")
         .and_then(|s| s.parse().ok())
         .unwrap_or(LXMRouter::MAX_PEERING_COST);
 

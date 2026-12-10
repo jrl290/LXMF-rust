@@ -31,14 +31,14 @@ pub fn decode_key(value: &str) -> Result<Vec<u8>, String> {
     // Try hex first
     if !trimmed.is_empty()
         && trimmed.chars().all(|c| c.is_ascii_hexdigit())
-        && trimmed.len() % 2 == 0
+        && trimmed.len().is_multiple_of(2)
     {
         return reticulum_rust::decode_hex(trimmed)
             .ok_or_else(|| "Hex decode failed".to_string());
     }
     // Fall back to base32 with auto-padding
     let mut padded = trimmed.to_string();
-    while padded.len() % 8 != 0 {
+    while !padded.len().is_multiple_of(8) {
         padded.push('=');
     }
     data_encoding::BASE32

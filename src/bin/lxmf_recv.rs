@@ -252,7 +252,7 @@ fn main() -> Result<(), String> {
                 eprintln!("[sync] Path timeout after {}s — trying anyway", sync_timeout);
                 break;
             }
-            if path_start.elapsed().as_secs() % 15 == 0 && path_start.elapsed().as_secs() > 0 {
+            if path_start.elapsed().as_secs().is_multiple_of(15) && path_start.elapsed().as_secs() > 0 {
                 reticulum_rust::transport::Transport::request_path(&prop_bytes, None, None, None, None);
             }
             thread::sleep(Duration::from_millis(500));

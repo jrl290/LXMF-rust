@@ -28,6 +28,11 @@ pub const FIELD_RENDERER: u8 = 0x0F;
 /// source. Retichat (REACTIONS-DESIGN.md): an empty REACTION_CONTENT removes
 /// the reactor's reaction, and in a Group REACTION_TO holds the target's
 /// 16-byte post id instead of an LXMF hash.
+/// Upstream LXMF 1.3.2: reply reference (full `LXMessage.hash`).
+pub const FIELD_REPLY_TO: u8 = 0x30;
+/// Upstream LXMF 1.3.2: quoted reply snippet (UTF-8).
+pub const FIELD_REPLY_QUOTE: u8 = 0x31;
+
 pub const FIELD_REACTION: u8 = 0x40;
 /// Key of [`FIELD_REACTION`]: the target, the full `LXMessage.hash`.
 pub const REACTION_TO: u8 = 0x00;
@@ -35,6 +40,14 @@ pub const REACTION_TO: u8 = 0x00;
 pub const REACTION_CONTENT: u8 = 0x01;
 /// Retichat's bound on REACTION_CONTENT, in bytes: longer ones are refused.
 pub const REACTION_CONTENT_MAX: usize = 64;
+
+/// Upstream LXMF 1.3.2: comment on another message (`{COMMENT_FOR: bytes}`).
+pub const FIELD_COMMENT: u8 = 0x41;
+pub const COMMENT_FOR: u8 = 0x00;
+
+/// Upstream LXMF 1.3.2: continuation of an earlier message (`{CONTINUATION_OF: bytes}`).
+pub const FIELD_CONTINUATION: u8 = 0x42;
+pub const CONTINUATION_OF: u8 = 0x00;
 
 /// DISPLAY_NAMES.md §2.1 / §10: the Retichat field. Its value is a msgpack
 /// map of small integer keys (`crate::retichat_field::RF_*`): key 0 is the
@@ -83,6 +96,7 @@ pub const PN_META_SYNC_STRATUM: u8 = 0x02;
 pub const PN_META_SYNC_THROTTLE: u8 = 0x03;
 pub const PN_META_AUTH_BAND: u8 = 0x04;
 pub const PN_META_UTIL_PRESSURE: u8 = 0x05;
+pub const PN_META_IMPL_NAME: u8 = 0xFE;
 pub const PN_META_CUSTOM: u8 = 0xFF;
 
 pub fn display_name_from_app_data(app_data: Option<&[u8]>) -> Option<String> {
@@ -93,8 +107,9 @@ pub fn display_name_from_app_data(app_data: Option<&[u8]>) -> Option<String> {
 
 	if is_msgpack_list(data) {
 		if let Some(Value::Array(items)) = decode_msgpack_value(data) {
-			if let Some(name_value) = items.get(0) {
-				return value_to_utf8(name_value);
+			if let Some(name_value) = items.first() {
+				return value_to_utf8(name_value)
+					.map(|s| s.replace('\0', "").trim().to_string());
 			}
 		}
 		None
@@ -175,7 +190,11 @@ pub fn peer_accepts_compression(destination_hash: &[u8]) -> bool {
 	compression_support_from_app_data(app_data.as_deref()).unwrap_or(true)
 }
 
-pub fn stamp_cost_from_app_data(app_data: Option<&[u8]>) -> Option<i64> {
+/// Extract the delivery stamp cost from announce `app_data` per LXMF 1.3.2.
+///
+/// Prefers element 3 (exact fractional cost `f64`) when present and numeric,
+/// falling back to element 1 (transitional integer/float cost).
+pub fn stamp_cost_from_app_data(app_data: Option<&[u8]>) -> Option<f64> {
 	let data = app_data?;
 	if data.is_empty() {
 		return None;
@@ -183,12 +202,36 @@ pub fn stamp_cost_from_app_data(app_data: Option<&[u8]>) -> Option<i64> {
 
 	if is_msgpack_list(data) {
 		if let Some(Value::Array(items)) = decode_msgpack_value(data) {
-			return items.get(1).and_then(cost_from_value);
+			if items.len() < 2 {
+				return None;
+			}
+			if let Some(v) = items.get(3).and_then(float_from_value) {
+				return Some(v);
+			}
+			return items.get(1).and_then(float_from_value);
 		}
 		None
 	} else {
 		None
 	}
+}
+
+/// Extract PN implementation name (`0xFE`) and version (`0x00`) from msgpack metadata bytes.
+pub fn pn_metadata_impl_and_version(metadata_bytes: &[u8]) -> (Option<String>, Option<String>) {
+	let map = match decode_msgpack_value(metadata_bytes) {
+		Some(Value::Map(entries)) => entries,
+		_ => return (None, None),
+	};
+	let mut impl_name = None;
+	let mut version = None;
+	for (k, v) in &map {
+		if value_key_matches(k, PN_META_IMPL_NAME) {
+			impl_name = value_to_utf8(v);
+		} else if value_key_matches(k, PN_META_VERSION) {
+			version = value_to_utf8(v);
+		}
+	}
+	(impl_name, version)
 }
 
 pub fn pn_name_from_app_data(app_data: Option<&[u8]>) -> Option<String> {
@@ -216,7 +259,10 @@ pub fn pn_name_from_app_data(app_data: Option<&[u8]>) -> Option<String> {
 	None
 }
 
-pub fn pn_stamp_cost_from_app_data(app_data: Option<&[u8]>) -> Option<i64> {
+/// Extract the propagation node target stamp cost per LXMF 1.3.2.
+///
+/// Prefers element `7[0]` (exact fractional `f64`) when present, falling back to `5[0]`.
+pub fn pn_stamp_cost_from_app_data(app_data: Option<&[u8]>) -> Option<f64> {
 	let data = app_data?;
 	if !pn_announce_data_is_valid(data) {
 		return None;
@@ -227,12 +273,18 @@ pub fn pn_stamp_cost_from_app_data(app_data: Option<&[u8]>) -> Option<i64> {
 		_ => return None,
 	};
 
+	if let Some(Value::Array(frac)) = items.get(7) {
+		if let Some(v) = frac.first().and_then(float_from_value) {
+			return Some(v);
+		}
+	}
+
 	let stamp_costs = match items.get(5) {
 		Some(Value::Array(values)) => values,
 		_ => return None,
 	};
 
-	stamp_costs.get(0).and_then(cost_from_value)
+	stamp_costs.first().and_then(float_from_value)
 }
 
 pub fn pn_announce_data_is_valid(data: &[u8]) -> bool {
@@ -260,9 +312,7 @@ pub fn pn_announce_data_is_valid(data: &[u8]) -> bool {
 		_ => return false,
 	}
 
-	// items[3] and items[4]: per-transfer and per-sync limits.
-	// Python LXMF sends these as float, int, or None depending on configuration.
-	// We accept any numeric type or nil — we only need to confirm presence.
+	// items[3] and items[4]: per-transfer and per-sync limits
 	match items.get(3) {
 		Some(Value::Integer(_)) | Some(Value::F32(_)) | Some(Value::F64(_)) | Some(Value::Nil) | None => {}
 		_ => return false,
@@ -272,24 +322,44 @@ pub fn pn_announce_data_is_valid(data: &[u8]) -> bool {
 		_ => return false,
 	}
 
-	// items[5]: stamp cost array. Only items[0] (the required stamp cost) needs to
-	// be a cost: an integer or a fraction, as cost_from_value reads it. items[1]
-	// (flexibility) and items[2] (peering cost) may be nil when the prop node
-	// hasn't configured them.
+	// items[5]: transitional stamp cost array [cost, flex, peering_cost]
 	let stamp_costs = match items.get(5) {
-		Some(Value::Array(values)) => values,
+		Some(Value::Array(values)) if values.len() >= 3 => values,
 		_ => return false,
 	};
+	for entry in &stamp_costs[..3] {
+		match float_from_value(entry) {
+			Some(v) if v >= 0.0 => {}
+			_ => return false,
+		}
+	}
 
-	if stamp_costs.is_empty() {
+	// items[6]: metadata map — LXMF 1.3.2 requires PN_META_IMPL_NAME (0xFE) and PN_META_VERSION (0x00)
+	let metadata = match items.get(6) {
+		Some(Value::Map(entries)) => entries,
+		_ => return false,
+	};
+	let has_impl = metadata.iter().any(|(k, _)| value_key_matches(k, PN_META_IMPL_NAME));
+	let has_version = metadata.iter().any(|(k, _)| value_key_matches(k, PN_META_VERSION));
+	if !has_impl || !has_version {
 		return false;
 	}
 
-	if cost_from_value(&stamp_costs[0]).is_none() {
-		return false;
+	// items[7] (optional transitional fractional stamp costs array)
+	if let Some(frac_val) = items.get(7) {
+		let frac = match frac_val {
+			Value::Array(values) if values.len() >= 3 => values,
+			_ => return false,
+		};
+		for entry in &frac[..3] {
+			match float_from_value(entry) {
+				Some(v) if v >= 0.0 => {}
+				_ => return false,
+			}
+		}
 	}
 
-	matches!(items.get(6), Some(Value::Map(_)))
+	true
 }
 
 fn is_msgpack_list(data: &[u8]) -> bool {
@@ -321,28 +391,14 @@ fn value_to_i64(value: &Value) -> Option<i64> {
 /// always meets the fractional cost. LXMF 1.3.2 announces its costs rounded
 /// up, and says the fractions take their place after Reticulum 1.6.2. `None`
 /// for anything else.
-pub(crate) fn cost_from_value(value: &Value) -> Option<i64> {
-	whole_from_value(value, f64::ceil)
-}
-
-/// The stamp cost flexibility in a propagation announce, read as
-/// [`cost_from_value`] reads a cost but with a fraction rounded down. A node
-/// takes a stamp worth at least its cost less its flexibility, both as
-/// fractions, and the cost rounded up less the flexibility rounded down never
-/// asks for less than that.
-pub(crate) fn flexibility_from_value(value: &Value) -> Option<i64> {
-	whole_from_value(value, f64::floor)
-}
-
-/// An integer as [`value_to_i64`] reads it, or a finite non-negative fraction
-/// made whole by `round`.
-fn whole_from_value(value: &Value, round: fn(f64) -> f64) -> Option<i64> {
-	let number = match *value {
-		Value::F64(number) => number,
-		Value::F32(number) => f64::from(number),
-		ref other => return value_to_i64(other),
-	};
-	(number >= 0.0 && round(number) < i64::MAX as f64).then(|| round(number) as i64)
+/// Read an integer or finite float from msgpack as `f64`.
+pub(crate) fn float_from_value(value: &Value) -> Option<f64> {
+	match *value {
+		Value::F64(n) if n.is_finite() => Some(n),
+		Value::F32(n) if n.is_finite() => Some(f64::from(n)),
+		Value::Integer(int) => int.as_i64().map(|v| v as f64).or_else(|| int.as_u64().map(|v| v as f64)),
+		_ => None,
+	}
 }
 
 fn value_key_matches(value: &Value, target: u8) -> bool {
@@ -389,7 +445,7 @@ mod distro_flag_tests {
 
 #[cfg(test)]
 pub(crate) mod announce_cost_tests {
-	use super::{cost_from_value, flexibility_from_value, pn_announce_data_is_valid, pn_stamp_cost_from_app_data, stamp_cost_from_app_data};
+	use super::{float_from_value, pn_announce_data_is_valid, pn_stamp_cost_from_app_data, stamp_cost_from_app_data};
 	use rmpv::Value;
 
 	fn pack(v: Value) -> Vec<u8> {
@@ -422,51 +478,37 @@ pub(crate) mod announce_cost_tests {
 	}
 
 	#[test]
-	fn a_fractional_propagation_cost_is_read_rounded_up() {
+	fn a_fractional_propagation_cost_prefers_element_7_exact_float() {
 		let fractions = propagation_announce(vec![Value::F64(22.5), Value::F64(8.3), Value::F64(23.2)]);
 		assert!(pn_announce_data_is_valid(&fractions));
-		assert_eq!(pn_stamp_cost_from_app_data(Some(&fractions)), Some(23));
+		assert_eq!(pn_stamp_cost_from_app_data(Some(&fractions)), Some(22.5));
 		let rounded = propagation_announce(vec![Value::from(23), Value::from(9), Value::from(24)]);
 		assert!(pn_announce_data_is_valid(&rounded));
-		assert_eq!(pn_stamp_cost_from_app_data(Some(&rounded)), Some(23));
+		assert_eq!(pn_stamp_cost_from_app_data(Some(&rounded)), Some(22.5));
 		let negative = propagation_announce(vec![Value::F64(-1.5), Value::F64(8.3), Value::F64(23.2)]);
 		assert!(!pn_announce_data_is_valid(&negative));
 	}
 
 	#[test]
-	fn a_fractional_delivery_cost_is_read_rounded_up() {
+	fn a_fractional_delivery_cost_prefers_element_3_exact_float() {
 		// LXMF 1.3.2's lxmf.delivery announce: [name, cost rounded up, [SF_COMPRESSION], cost].
-		let delivery = |cost: Value| {
-			let data = pack(Value::Array(vec![Value::Binary(b"Alice".to_vec()), cost, Value::Array(vec![Value::from(0)]), Value::F64(22.5)]));
+		let delivery = |cost: Value, frac: Value| {
+			let data = pack(Value::Array(vec![Value::Binary(b"Alice".to_vec()), cost, Value::Array(vec![Value::from(0)]), frac]));
 			[data, network_stamp()].concat()
 		};
-		assert_eq!(stamp_cost_from_app_data(Some(&delivery(Value::from(23)))), Some(23));
-		assert_eq!(stamp_cost_from_app_data(Some(&delivery(Value::F64(22.5)))), Some(23));
-		assert_eq!(stamp_cost_from_app_data(Some(&delivery(Value::Nil))), None);
+		assert_eq!(stamp_cost_from_app_data(Some(&delivery(Value::from(23), Value::F64(22.5)))), Some(22.5));
+		assert_eq!(stamp_cost_from_app_data(Some(&delivery(Value::F64(22.5), Value::Nil))), Some(22.5));
+		assert_eq!(stamp_cost_from_app_data(Some(&delivery(Value::Nil, Value::Nil))), None);
 	}
 
 	#[test]
-	fn a_cost_is_an_integer_or_a_finite_non_negative_fraction() {
-		assert_eq!(cost_from_value(&Value::from(8)), Some(8));
-		assert_eq!(cost_from_value(&Value::from(-1)), Some(-1), "an integer as value_to_i64 reads it");
-		assert_eq!(cost_from_value(&Value::F64(8.0)), Some(8));
-		assert_eq!(cost_from_value(&Value::F32(0.25)), Some(1));
-		for other in [Value::F64(-0.5), Value::F64(f64::NAN), Value::F64(f64::INFINITY), Value::Nil, Value::from("8")] {
-			assert_eq!(cost_from_value(&other), None, "{other:?}");
-		}
-	}
-
-	/// A node takes a stamp worth at least its cost less its flexibility, as
-	/// fractions: 22.5 less 8.3 is 14.2, so 23 less 9 would fall short.
-	#[test]
-	fn a_flexibility_fraction_is_rounded_down() {
-		assert_eq!(flexibility_from_value(&Value::F64(8.3)), Some(8));
-		assert_eq!(cost_from_value(&Value::F64(22.5)).unwrap() - flexibility_from_value(&Value::F64(8.3)).unwrap(), 15);
-		assert_eq!(flexibility_from_value(&Value::from(3)), Some(3));
-		assert_eq!(flexibility_from_value(&Value::F64(8.0)), Some(8));
-		assert_eq!(flexibility_from_value(&Value::F32(0.75)), Some(0));
-		for other in [Value::F64(-0.5), Value::F64(f64::NAN), Value::F64(f64::INFINITY), Value::Nil] {
-			assert_eq!(flexibility_from_value(&other), None, "{other:?}");
+	fn float_from_value_accepts_integers_and_finite_floats() {
+		assert_eq!(float_from_value(&Value::from(8)), Some(8.0));
+		assert_eq!(float_from_value(&Value::from(-1)), Some(-1.0));
+		assert_eq!(float_from_value(&Value::F64(22.5)), Some(22.5));
+		assert_eq!(float_from_value(&Value::F32(0.25)), Some(0.25));
+		for other in [Value::F64(f64::NAN), Value::F64(f64::INFINITY), Value::F64(f64::NEG_INFINITY), Value::Nil, Value::from("8")] {
+			assert_eq!(float_from_value(&other), None, "{other:?}");
 		}
 	}
 }

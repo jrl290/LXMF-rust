@@ -1,5 +1,5 @@
-/// Test rmp_serde ByteBuf vs Vec<u8> format behavior
-/// Usage: rmp_format_test
+//! Test rmp_serde ByteBuf vs Vec<u8> format behavior
+//! Usage: rmp_format_test
 
 fn main() {
     use rmp_serde::{to_vec, from_slice};
@@ -72,13 +72,13 @@ fn main() {
                         ratchets_blob[..8].iter().map(|b| format!("{:02x}", b)).collect::<Vec<_>>().join(" "));
                     
                     // Try Vec<ByteBuf>
-                    match from_slice::<Vec<serde_bytes::ByteBuf>>(&ratchets_blob) {
+                    match from_slice::<Vec<serde_bytes::ByteBuf>>(ratchets_blob) {
                         Ok(r) => eprintln!("Ratchets as Vec<ByteBuf>: {} items", r.len()),
                         Err(e) => eprintln!("Ratchets as Vec<ByteBuf>: FAILED - {}", e),
                     }
                     
                     // Try Vec<Vec<u8>>
-                    match from_slice::<Vec<Vec<u8>>>(&ratchets_blob) {
+                    match from_slice::<Vec<Vec<u8>>>(ratchets_blob) {
                         Ok(r) => eprintln!("Ratchets as Vec<Vec<u8>>: {} items, first len={}", r.len(), r[0].len()),
                         Err(e) => eprintln!("Ratchets as Vec<Vec<u8>>: FAILED - {}", e),
                     }

@@ -1,3 +1,4 @@
+#![allow(clippy::not_unsafe_ptr_arg_deref)]
 //! Universal C FFI for the LXMF client.
 //!
 //! This is the **single, authoritative** C interface for any language bridge
@@ -55,7 +56,7 @@ fn string_to_cstr(s: &str) -> *mut c_char {
 
 fn parse_aspect_spec(aspects: &str) -> Vec<&str> {
     aspects
-        .split(|c| c == '.' || c == ',')
+        .split(['.', ','])
         .map(str::trim)
         .filter(|segment| !segment.is_empty())
         .collect()
@@ -155,8 +156,8 @@ pub type LxmfAppLinkPacketCallback = extern "C" fn(
 ///
 /// `status` is one of:
 ///   * 0 = success — `bytes`/`bytes_len` describe the response payload.
-///         The pointer is only valid for the duration of the callback;
-///         copy before returning.
+///     The pointer is only valid for the duration of the callback;
+///     copy before returning.
 ///   * 1 = timeout
 ///   * 2 = failed (peer rejected / link torn down before response)
 ///   * 3 = error (link not active, invalid args; check `lxmf_last_error`)
@@ -229,11 +230,11 @@ pub extern "C" fn lxmf_free_bytes(ptr: *mut u8, len: u32) {
 /// - `identity_path`   — Path to identity file
 /// - `create_identity` — If non-zero and identity file missing, create one
 /// - `display_name`    — the initial Message Display Name (DISPLAY_NAMES.md
-///                       §4.1): sent inside messages (key 0 of field 0xD1) by the name
-///                       ledger's rule, never announced. Empty = none. Change
-///                       it later with `lxmf_client_set_message_display_name`;
-///                       the Announce Display Name starts empty and is set
-///                       with `lxmf_client_set_announce_display_name`.
+///   §4.1): sent inside messages (key 0 of field 0xD1) by the name
+///   ledger's rule, never announced. Empty = none. Change
+///   it later with `lxmf_client_set_message_display_name`;
+///   the Announce Display Name starts empty and is set
+///   with `lxmf_client_set_announce_display_name`.
 /// - `log_level`       — 0–7 or -1 for default
 /// - `stamp_cost`      — Stamp cost for delivery endpoint (-1 = none)
 #[no_mangle]
@@ -298,7 +299,7 @@ pub extern "C" fn lxmf_client_start_with_ratchets(
         stamp_cost: if stamp_cost < 0 {
             None
         } else {
-            Some(stamp_cost as u32)
+            Some(stamp_cost as f64)
         },
         ratchets_mirror_dir: if mirror_dir.is_empty() { None } else { Some(mirror_dir) },
         ratchets_frozen: ratchets_frozen != 0,
@@ -611,7 +612,7 @@ pub extern "C" fn lxmf_app_link_register_packet_callback(
             return -1;
         }
     };
-    let mut guard = arc.lock().unwrap();
+    let guard = arc.lock().unwrap();
 
     let dest = unsafe { std::slice::from_raw_parts(dest_hash, dest_len as usize) };
     let ctx = SendPtr(context);
@@ -919,6 +920,7 @@ pub extern "C" fn lxmf_client_announce(client: u64) -> i32 {
 ///   * once on every interface false→true `online` transition, and
 ///   * every `refresh_secs` seconds (pass 0.0 to disable periodic
 ///     refresh and only re-announce on interface up-edges).
+///
 /// Both are held per destination and per interface to one announce per
 /// period (`refresh_secs`, or 30 min when 0.0), counted from the last
 /// announce there, including the application's own `lxmf_client_announce`,
@@ -2423,4 +2425,40 @@ mod retichat_field_export_tests {
         rmpv::encode::write_value(&mut after, &arc.lock().unwrap().fields).unwrap();
         assert_eq!(after, bytes, "no refused call changed the message");
     }
+}
+
+/// LXMF 1.3.2 additive hook: set fractional delivery stamp cost (`f64`, <= 0 clears).
+/// Returns 0 on success, -1 on error.
+#[no_mangle]
+pub extern "C" fn lxmf_client_set_stamp_cost_f64(client: u64, cost: f64) -> i32 {
+    with_client!(client, c, {
+        let opt = if cost.is_finite() && cost > 0.0 { Some(cost) } else { None };
+        match c.set_inbound_stamp_cost(opt) {
+            Ok(true) => 0,
+            Ok(false) => -1,
+            Err(e) => {
+                set_error(e);
+                -1
+            }
+        }
+    })
+}
+
+/// LXMF 1.3.2 additive hook: set RNS 1.6.2 destination stamp value (`f64`) on the delivery destination.
+/// Returns 0 on success, -1 on error.
+#[no_mangle]
+pub extern "C" fn lxmf_client_set_delivery_stamp_value(client: u64, value: f64) -> i32 {
+    with_client!(client, c, {
+        if !value.is_finite() || value < 0.0 {
+            return -1;
+        }
+        match c.set_delivery_stamp_value(value) {
+            Ok(true) => 0,
+            Ok(false) => -1,
+            Err(e) => {
+                set_error(e);
+                -1
+            }
+        }
+    })
 }

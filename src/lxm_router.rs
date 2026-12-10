@@ -27,7 +27,7 @@ use reticulum_rust::{hexrep, log, prettyhexrep, prettytime, LOG_DEBUG, LOG_ERROR
 use crate::handlers::{delivery_announce_handler, propagation_announce_handler};
 use crate::lx_message::{LXMessage, mark_delivered_shared, link_packet_timed_out_shared, mark_propagated_shared, propagation_packet_timed_out_shared, request_prop_fallback_shared, transfer_progress_reporter};
 use crate::lx_stamper;
-use crate::lxmf::{cost_from_value, flexibility_from_value, pn_announce_data_is_valid, APP_NAME, FIELD_TICKET};
+use crate::lxmf::{pn_announce_data_is_valid, APP_NAME, FIELD_TICKET};
 use crate::lxm_peer::LXMPeer;
 use crate::display_name;
 use crate::name_ledger::{self, NameLedger};
@@ -82,7 +82,7 @@ pub struct PropagationEntry {
 	pub size: usize,
 	pub handled_peers: Vec<Vec<u8>>,
 	pub unhandled_peers: Vec<Vec<u8>>,
-	pub stamp_value: u32,
+	pub stamp_value: f64,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -148,7 +148,7 @@ pub struct PropagationCarrier {
     pub get: Arc<dyn Fn(Vec<u8>, CarrierDone) + Send + Sync>,
     /// The stamp cost the node takes an upload at by this way: the router
     /// stamps each upload it carries at it, and asks no announce for it.
-    pub stamp_cost: u32,
+    pub stamp_cost: f64,
 }
 
 /// One request of the two-phase message get (`send_sync_request`).
@@ -170,7 +170,7 @@ pub struct LXMRouter {
 	// inbound_links moved to AppLinks::inbound_links — see AppLinks::register_inbound
 	pub backchannel_identified_links: HashMap<Vec<u8>, bool>,
 	pub delivery_destinations: HashMap<Vec<u8>, Destination>,
-	pub delivery_stamp_costs: HashMap<Vec<u8>, u32>,
+	pub delivery_stamp_costs: HashMap<Vec<u8>, f64>,
 	/// DISPLAY_NAMES.md §4.1: the Message Display Name, cleaned, or none.
 	/// Router-wide: it names every outbound message whatever its source
 	/// (device or distro). Set from `register_delivery_identity`'s
@@ -236,10 +236,14 @@ pub struct LXMRouter {
 	pub propagation_per_transfer_limit: f64,
 	pub propagation_per_sync_limit: f64,
 	pub delivery_per_transfer_limit: f64,
-	pub propagation_stamp_cost: u32,
-	pub propagation_stamp_cost_flexibility: u32,
-	pub peering_cost: u32,
-	pub max_peering_cost: u32,
+	pub propagation_stamp_cost: f64,
+	pub propagation_stamp_cost_flexibility: f64,
+	pub peering_cost: f64,
+	pub max_peering_cost: f64,
+	pub retain_on_propagation_success: bool,
+	pub sequential_validation: bool,
+	pub static_sequential: bool,
+	pub max_inbound_syncs: usize,
 	pub enforce_ratchets: bool,
 	pub enforce_stamps: bool,
 	pub pending_deferred_stamps: HashMap<Vec<u8>, Arc<Mutex<LXMessage>>>,
@@ -258,7 +262,7 @@ pub struct LXMRouter {
 	pub validated_peer_links: HashMap<Vec<u8>, bool>,
 	pub locally_delivered_transient_ids: HashMap<Vec<u8>, f64>,
 	pub locally_processed_transient_ids: HashMap<Vec<u8>, f64>,
-	pub outbound_stamp_costs: HashMap<Vec<u8>, (f64, u32)>,
+	pub outbound_stamp_costs: HashMap<Vec<u8>, (f64, f64)>,
 	pub available_tickets: AvailableTickets,
 
 	pub outbound_processing_lock: Mutex<()>,
@@ -326,8 +330,12 @@ impl LXMRouter {
 	// TCP default. When slower interfaces (RNode/Serial/LoRa) are added,
 	// look up the dest's path entry via_interface and use a longer timeout.
 	pub const DIRECT_LINK_TIMEOUT: f64 = 8.0;
-	pub const LINK_MAX_INACTIVITY: f64 = 10.0 * 60.0;
+	pub const SLOW_INTERFACE_BITRATE: u64 = 2000;
+	pub const AIRTIME_AWARE_MTU_TIME: f64 = 0.5;
+	pub const LINK_MAX_INACTIVITY: f64 = 20.0 * 60.0;
 	pub const P_LINK_MAX_INACTIVITY: f64 = 3.0 * 60.0;
+	pub const DELIVERY_LINK_COST: f64 = 3.25;
+	pub const PROPAGATION_LINK_COST: f64 = 3.25;
 
 	pub const MESSAGE_EXPIRY: f64 = 30.0 * 24.0 * 60.0 * 60.0;
 	pub const STAMP_COST_EXPIRY: f64 = 45.0 * 24.0 * 60.0 * 60.0;
@@ -341,11 +349,14 @@ impl LXMRouter {
 	pub const ROTATION_HEADROOM_PCT: f64 = 10.0;
 	pub const ROTATION_AR_MAX: f64 = 0.5;
 
-	pub const PEERING_COST: u32 = 18;
-	pub const MAX_PEERING_COST: u32 = 26;
-	pub const PROPAGATION_COST_MIN: u32 = 13;
-	pub const PROPAGATION_COST_FLEX: u32 = 3;
-	pub const PROPAGATION_COST: u32 = 16;
+	pub const PEERING_COST: f64 = 23.2;
+	pub const MAX_PEERING_COST: f64 = 31.5;
+	pub const PROPAGATION_COST_MIN: f64 = 13.0;
+	pub const PROPAGATION_COST_FLEX: f64 = 3.0;
+	pub const PROPAGATION_COST: f64 = 22.5;
+	pub const SEQUENTIAL_VALIDATION: bool = true;
+	pub const STATIC_SEQUENTIAL: bool = false;
+	pub const MAX_INBOUND_SYNCS: usize = 3;
 	pub const PROPAGATION_LIMIT: f64 = 256.0;
 	pub const SYNC_LIMIT: f64 = Self::PROPAGATION_LIMIT * 40.0;
 	pub const DELIVERY_LIMIT: f64 = 1000.0;
@@ -410,10 +421,10 @@ impl LXMRouter {
 		max_peers: Option<usize>,
 		from_static_only: bool,
 		sync_strategy: u8,
-		propagation_cost: u32,
-		propagation_cost_flexibility: u32,
-		peering_cost: u32,
-		max_peering_cost: u32,
+		propagation_cost: f64,
+		propagation_cost_flexibility: f64,
+		peering_cost: f64,
+		max_peering_cost: f64,
 		name: Option<String>,
 	) -> Result<Arc<Mutex<Self>>, String> {
 		let identity = identity.unwrap_or_else(|| Identity::new(true));
@@ -426,12 +437,13 @@ impl LXMRouter {
 			propagation_cost = Self::PROPAGATION_COST_MIN;
 		}
 
-		let propagation_destination = Destination::new_inbound(
+		let mut propagation_destination = Destination::new_inbound(
 			Some(identity.clone()),
 			DestinationType::Single,
 			APP_NAME.to_string(),
 			vec!["propagation".to_string()],
 		)?;
+		propagation_destination.set_link_cost(Self::PROPAGATION_LINK_COST);
 
 		let (outbound_wake_tx, outbound_wake_rx) = mpsc::channel::<()>();
 
@@ -480,6 +492,10 @@ impl LXMRouter {
 			propagation_stamp_cost_flexibility: propagation_cost_flexibility,
 			peering_cost,
 			max_peering_cost,
+			retain_on_propagation_success: false,
+			sequential_validation: Self::SEQUENTIAL_VALIDATION,
+			static_sequential: Self::STATIC_SEQUENTIAL,
+			max_inbound_syncs: Self::MAX_INBOUND_SYNCS,
 			enforce_ratchets,
 			enforce_stamps,
 			pending_deferred_stamps: HashMap::new(),
@@ -664,10 +680,10 @@ impl LXMRouter {
 		Ok(router)
 	}
 
-	pub fn update_stamp_cost(&mut self, destination_hash: &[u8], stamp_cost: Option<u32>) {
+	pub fn update_stamp_cost(&mut self, destination_hash: &[u8], stamp_cost: Option<f64>) {
 		if let Some(cost) = stamp_cost {
 			log(
-				&format!("Updating outbound stamp cost for {} to {}", prettyhexrep(destination_hash), cost),
+				format!("Updating outbound stamp cost for {} to {}", prettyhexrep(destination_hash), cost),
 				LOG_DEBUG,
 				false,
 				false,
@@ -679,7 +695,7 @@ impl LXMRouter {
 		}
 	}
 
-	pub fn get_outbound_stamp_cost(&self, destination_hash: &[u8]) -> Option<u32> {
+	pub fn get_outbound_stamp_cost(&self, destination_hash: &[u8]) -> Option<f64> {
 		self.outbound_stamp_costs
 			.get(destination_hash)
 			.map(|entry| entry.1)
@@ -691,20 +707,27 @@ impl LXMRouter {
 			let dest_hex = reticulum_rust::hexrep(destination_hash, false);
 			match destination.announce(app_data.as_deref(), false, attached_interface, None, true) {
 				Ok(_) => {
-					reticulum_rust::log(&format!("[LXMF] Announce sent dest={}", dest_hex), reticulum_rust::LOG_NOTICE, false, false);
+					reticulum_rust::log(format!("[LXMF] Announce sent dest={}", dest_hex), reticulum_rust::LOG_NOTICE, false, false);
 					// Sync the destination to Transport so its ratchet keys are current
-					// (rotate_ratchets() runs during announce, generating new keys)
-					Transport::update_destination(destination.clone());
+					// (rotate_ratchets() runs during announce, generating new keys).
+					// Guard: if RNS 1.6.2 timebase-deferred this announce, destination.ratchets
+					// was not rotated/reloaded yet — avoid overwriting Transport's active ratchets
+					// with an empty Vec when a ratchet file already exists on disk.
+					let deferred_empty_ratchets = destination.ratchets.as_ref().is_some_and(|r| r.is_empty())
+						&& destination.ratchets_path.as_ref().is_some_and(|p| std::path::Path::new(p).exists());
+					if !deferred_empty_ratchets {
+						Transport::update_destination(destination.clone());
+					}
 					true
 				}
 				Err(e) => {
-					reticulum_rust::log(&format!("[LXMF] Announce FAILED dest={}: {}", dest_hex, e), reticulum_rust::LOG_ERROR, false, false);
+					reticulum_rust::log(format!("[LXMF] Announce FAILED dest={}: {}", dest_hex, e), reticulum_rust::LOG_ERROR, false, false);
 					false
 				}
 			}
 		} else {
 			let dest_hex = reticulum_rust::hexrep(destination_hash, false);
-			reticulum_rust::log(&format!("[LXMF] Announce: delivery destination {} not registered", dest_hex), reticulum_rust::LOG_ERROR, false, false);
+			reticulum_rust::log(format!("[LXMF] Announce: delivery destination {} not registered", dest_hex), reticulum_rust::LOG_ERROR, false, false);
 			false
 		}
 	}
@@ -745,14 +768,23 @@ impl LXMRouter {
 			None => Value::Nil,
 		};
 
-		let stamp_cost = self
+		let raw_cost = self
 			.delivery_stamp_costs
 			.get(destination_hash)
-			.map(|cost| Value::Integer((*cost as i64).into()))
+			.copied()
+			.filter(|c| c.is_finite() && *c > 0.0 && *c < reticulum_rust::transport::STAMP_COST_CAP)
+			.map(crate::lx_stamper::quantize_cost);
+		let ceil_cost = raw_cost
+			.map(|c| Value::Integer((c.ceil() as i64).into()))
 			.unwrap_or(Value::Nil);
+		let frac_cost = raw_cost.map(Value::F64).unwrap_or(Value::Nil);
+		let supported_functionality = Value::Array(vec![Value::Integer(
+			crate::lxmf::SF_COMPRESSION.into(),
+		)]);
 
 		let mut buf = Vec::new();
-		let payload = Value::Array(vec![display_name, stamp_cost]);
+		// LXMF 1.3.2 4-element format: [display_name, ceil(cost)|nil, [SF_COMPRESSION], cost_f64|nil]
+		let payload = Value::Array(vec![display_name, ceil_cost, supported_functionality, frac_cost]);
 		if write_value(&mut buf, &payload).is_ok() {
 			Some(buf)
 		} else {
@@ -788,7 +820,16 @@ impl LXMRouter {
 	}
 
 	pub fn get_propagation_node_announce_metadata(&self) -> Value {
-		let mut entries = Vec::new();
+		let mut entries = vec![
+			(
+				Value::Integer((crate::lxmf::PN_META_IMPL_NAME as i64).into()),
+				Value::String("lxmd".into()),
+			),
+			(
+				Value::Integer((crate::lxmf::PN_META_VERSION as i64).into()),
+				Value::String(crate::version::VERSION.into()),
+			),
+		];
 		if let Some(name) = &self.name {
 			entries.push((
 				Value::Integer((crate::lxmf::PN_META_NAME as i64).into()),
@@ -800,10 +841,18 @@ impl LXMRouter {
 
 	pub fn get_propagation_node_app_data(&self) -> Vec<u8> {
 		let node_state = self.propagation_node && !self.from_static_only;
-		let stamp_costs = Value::Array(vec![
-			Value::Integer((self.propagation_stamp_cost as i64).into()),
-			Value::Integer((self.propagation_stamp_cost_flexibility as i64).into()),
-			Value::Integer((self.peering_cost as i64).into()),
+		let prop_cost = crate::lx_stamper::quantize_cost(self.propagation_stamp_cost);
+		let prop_flex = crate::lx_stamper::quantize_cost(self.propagation_stamp_cost_flexibility);
+		let peer_cost = crate::lx_stamper::quantize_cost(self.peering_cost);
+		let ceil_costs = Value::Array(vec![
+			Value::Integer((prop_cost.ceil() as i64).into()),
+			Value::Integer((prop_flex.ceil() as i64).into()),
+			Value::Integer((peer_cost.ceil() as i64).into()),
+		]);
+		let frac_costs = Value::Array(vec![
+			Value::F64(prop_cost),
+			Value::F64(prop_flex),
+			Value::F64(peer_cost),
 		]);
 
 		let announce_data = Value::Array(vec![
@@ -812,8 +861,9 @@ impl LXMRouter {
 			Value::Boolean(node_state),
 			Value::Integer((self.propagation_per_transfer_limit as i64).into()),
 			Value::Integer((self.propagation_per_sync_limit as i64).into()),
-			stamp_costs,
+			ceil_costs,
 			self.get_propagation_node_announce_metadata(),
+			frac_costs,
 		]);
 
 		let mut buf = Vec::new();
@@ -884,7 +934,7 @@ impl LXMRouter {
 					_ => continue,
 				};
 
-				let stamp_value: u32 = match components[2].parse() {
+				let stamp_value: f64 = match components[2].parse() {
 					Ok(value) => value,
 					Err(_) => continue,
 				};
@@ -926,7 +976,7 @@ impl LXMRouter {
 			0
 		};
 		log(
-			&format!(
+			format!(
 				"Indexed {} messages in {}, {} msgs/s",
 				self.propagation_entries.len(),
 				prettytime(elapsed, false, false),
@@ -958,7 +1008,7 @@ impl LXMRouter {
 					}
 				} else {
 					log(
-						&format!("Could not load propagation node peering data from {}", peers_storage_path),
+						format!("Could not load propagation node peering data from {}", peers_storage_path),
 						LOG_ERROR,
 						false,
 						false,
@@ -970,7 +1020,7 @@ impl LXMRouter {
 		for static_peer in self.static_peers.clone() {
 			if !self.peers.contains_key(&static_peer) {
 				log(
-					&format!("Activating static peering with {}", prettyhexrep(&static_peer)),
+					format!("Activating static peering with {}", prettyhexrep(&static_peer)),
 					LOG_NOTICE,
 					false,
 					false,
@@ -1236,7 +1286,7 @@ impl LXMRouter {
 		}
 	}
 
-	pub fn get_stamp_value(&self, transient_id: &[u8]) -> Option<u32> {
+	pub fn get_stamp_value(&self, transient_id: &[u8]) -> Option<f64> {
 		self.propagation_entries.get(transient_id).map(|entry| entry.stamp_value)
 	}
 
@@ -1252,7 +1302,7 @@ impl LXMRouter {
 	/// the sends it let go of panic (`app_links::assert_after_the_outcome`);
 	/// tests join them. Empty in a release build.
 	pub(crate) fn process_outbound_pass(&mut self) -> Vec<thread::JoinHandle<()>> {
-		log(&format!("[POB] enter pending={}", self.pending_outbound.len()), LOG_VERBOSE, false, false);
+		log(format!("[POB] enter pending={}", self.pending_outbound.len()), LOG_VERBOSE, false, false);
 		let _guard = match self.outbound_processing_lock.lock() {
 			Ok(guard) => {
 				guard
@@ -1463,13 +1513,13 @@ impl LXMRouter {
 										match direct_link.identify(&identity) {
 											Ok(()) => {
 												self.backchannel_identified_links.insert(dest_hash.clone(), true);
-												log(&format!(
+												log(format!(
 													"Performed backchannel identification on outbound link to {}",
 													hexrep(&dest_hash, false)
 												), LOG_NOTICE, false, false);
 											},
 											Err(e) => {
-												log(&format!(
+												log(format!(
 													"Backchannel identify error: {}",
 													e
 												), LOG_NOTICE, false, false);
@@ -1493,16 +1543,6 @@ impl LXMRouter {
 					// in send_with_handle DIRECT PACKET branch. No retry (§3). §1 satisfied.
 					// Note: if DELIVERED fired first (fast LRPROOF, e.g. Retichat↔Retichat)
 					// the DELIVERED branch above this one wins — SENT is never reached.
-					if let Some(hash) = lxm.hash.as_ref() {
-						self.fire_message_state(hash, LXMessage::SENT);
-					}
-					remove = true;
-				} else if lxm.method == LXMessage::DIRECT && lxm.state == LXMessage::SENT {
-					// NEVER REMOVE EVER — §1,§3: DIRECT fire-and-forget terminal.
-					// Bytes were transmitted over an active link; SENT was set immediately
-					// in send_with_handle DIRECT PACKET branch. No retry (§3). §1 satisfied.
-					// Note: if DELIVERED fired first (fast LRPROOF, e.g. Retichat↔Retichat)
-					// the DELIVERED branch above this one wins — this branch is never reached.
 					if let Some(hash) = lxm.hash.as_ref() {
 						self.fire_message_state(hash, LXMessage::SENT);
 					}
@@ -1540,7 +1580,7 @@ impl LXMRouter {
 								if lxm.next_delivery_attempt.map(|t| now() > t).unwrap_or(true) {
 									if lxm.delivery_attempts >= Self::MAX_PATHLESS_TRIES && !Transport::has_path(&dest_hash) {
 										log(
-											&format!("Requesting path to {} after {} pathless tries", prettyhexrep(&dest_hash), lxm.delivery_attempts),
+											format!("Requesting path to {} after {} pathless tries", prettyhexrep(&dest_hash), lxm.delivery_attempts),
 											LOG_DEBUG,
 											false,
 											false,
@@ -1553,7 +1593,7 @@ impl LXMRouter {
 										&& Transport::has_path(&dest_hash)
 									{
 										log(
-											&format!("Rediscovering path to {} after failed opportunistic attempt", prettyhexrep(&dest_hash)),
+											format!("Rediscovering path to {} after failed opportunistic attempt", prettyhexrep(&dest_hash)),
 											LOG_DEBUG,
 											false,
 											false,
@@ -1644,7 +1684,7 @@ impl LXMRouter {
 							// NEVER REMOVE EVER — see DESIGN_PRINCIPLES.md §1,§3
 							if lxm.receipt_timed_out {
 								log(
-									&format!("[POB][{}] DIRECT AppLinks all tiers failed (receipt_timed_out)",
+									format!("[POB][{}] DIRECT AppLinks all tiers failed (receipt_timed_out)",
 										message_label),
 									LOG_NOTICE, false, false,
 								);
@@ -1666,14 +1706,14 @@ impl LXMRouter {
 										Ok(()) => match lxm.packed.clone() {
 											Some(p) => p,
 											None => {
-												log(&format!("[POB][{}] DIRECT pack succeeded but packed is None — failing", message_label), LOG_ERROR, false, false);
+												log(format!("[POB][{}] DIRECT pack succeeded but packed is None — failing", message_label), LOG_ERROR, false, false);
 												self.fail_message(&mut lxm);
 												remove = true;
 												Vec::new()
 											}
 										},
 										Err(e) => {
-											log(&format!("[POB][{}] DIRECT pack failed: {} — failing", message_label, e), LOG_ERROR, false, false);
+											log(format!("[POB][{}] DIRECT pack failed: {} — failing", message_label, e), LOG_ERROR, false, false);
 											self.fail_message(&mut lxm);
 											remove = true;
 											Vec::new()
@@ -1681,7 +1721,7 @@ impl LXMRouter {
 									}
 								};
 								if packed.is_empty() {
-									log(&format!("[POB][{}] DIRECT empty packed bytes — failing", message_label), LOG_ERROR, false, false);
+									log(format!("[POB][{}] DIRECT empty packed bytes — failing", message_label), LOG_ERROR, false, false);
 									self.fail_message(&mut lxm);
 									remove = true;
 								}
@@ -1696,7 +1736,7 @@ impl LXMRouter {
 									// NEVER REMOVE EVER — see DESIGN_PRINCIPLES.md §1
 									lxm.note_handed_to_app_links();
 									lxm.progress = 0.05;
-									log(&format!("[POB][{}] DIRECT AppLinks::send starting", message_label), LOG_NOTICE, false, false);
+									log(format!("[POB][{}] DIRECT AppLinks::send starting", message_label), LOG_NOTICE, false, false);
 
 									let msg_del = message.clone();
 									let msg_prop = message.clone();
@@ -1746,22 +1786,22 @@ impl LXMRouter {
 
 							if let Some(link_arc) = direct_link {
 								let status: u8 = link_arc.status();
-								log(&format!("[POB][{}] DIRECT has-link status={}", message_label, status), LOG_NOTICE, false, false);
+								log(format!("[POB][{}] DIRECT has-link status={}", message_label, status), LOG_NOTICE, false, false);
 							if status == reticulum_rust::link::STATE_ACTIVE {
 								// Happy path: link is up — send now.
 								if lxm.progress < 0.05 { lxm.progress = 0.05; }
 								if lxm.state != LXMessage::SENDING {
-									log(&format!("[POB][{}] DIRECT ACTIVE sending", message_label), LOG_NOTICE, false, false);
+									log(format!("[POB][{}] DIRECT ACTIVE sending", message_label), LOG_NOTICE, false, false);
 									let snap = link_arc.snapshot().ok();
 									if let Some(ref snap) = snap {
 										if snap.initiator && !self.backchannel_identified_links.contains_key(&dest_hash) {
 											let source_identity = lxm.source().and_then(|s| s.identity.clone());
 											if let Some(identity) = source_identity {
-												log(&format!("[POB][{}] Pre-send identify on link {}", message_label, hexrep(&snap.link_id, false)), LOG_NOTICE, false, false);
+												log(format!("[POB][{}] Pre-send identify on link {}", message_label, hexrep(&snap.link_id, false)), LOG_NOTICE, false, false);
 												if let Err(e) = link_arc.identify(&identity) {
-													log(&format!("[POB][{}] identify error: {}", message_label, e), LOG_NOTICE, false, false);
+													log(format!("[POB][{}] identify error: {}", message_label, e), LOG_NOTICE, false, false);
 												} else {
-													log(&format!("[POB][{}] Pre-send identify OK", message_label), LOG_NOTICE, false, false);
+													log(format!("[POB][{}] Pre-send identify OK", message_label), LOG_NOTICE, false, false);
 													self.backchannel_identified_links.insert(dest_hash.clone(), true);
 												}
 											}
@@ -1772,13 +1812,13 @@ impl LXMRouter {
 									}
 									lxm.set_delivery_link(link_arc.clone());
 									if let Err(err) = lxm.send_with_handle(Some(message.clone())) {
-										log(&format!("[POB][{}] DIRECT send FAILED: {}", message_label, err), LOG_NOTICE, false, false);
+										log(format!("[POB][{}] DIRECT send FAILED: {}", message_label, err), LOG_NOTICE, false, false);
 										lxm.state = LXMessage::OUTBOUND;
 										lxm.clear_delivery_link();
-										log(&format!("[POB][{}] DIRECT send error → downgrading to PROPAGATED", message_label), LOG_NOTICE, false, false);
+										log(format!("[POB][{}] DIRECT send error → downgrading to PROPAGATED", message_label), LOG_NOTICE, false, false);
 										lxm.method = LXMessage::PROPAGATED;
 									} else {
-										log(&format!("[POB][{}] DIRECT send OK", message_label), LOG_NOTICE, false, false);
+										log(format!("[POB][{}] DIRECT send OK", message_label), LOG_NOTICE, false, false);
 										if !backchannel_setup_links.iter().any(|(l, _)| l.same_link(&link_arc)) {
 											backchannel_setup_links.push((link_arc.clone(), dest_hash.clone()));
 										}
@@ -1796,14 +1836,14 @@ impl LXMRouter {
 								self.outbound_links.remove(&dest_hash);
 								self.backchannel_identified_links.remove(&dest_hash);
 								log(
-									&format!("[POB][{}] DIRECT link CLOSED → requesting new path", message_label),
+									format!("[POB][{}] DIRECT link CLOSED → requesting new path", message_label),
 									LOG_NOTICE, false, false,
 								);
 								// NEVER REMOVE EVER — see DESIGN_PRINCIPLES.md §1
 								lxm.delivery_attempts += 1;
 								if lxm.delivery_attempts >= Self::MAX_DELIVERY_ATTEMPTS {
 									log(
-										&format!("[POB][{}] DIRECT max link-closure count ({}) — failing",
+										format!("[POB][{}] DIRECT max link-closure count ({}) — failing",
 											message_label, lxm.delivery_attempts),
 										LOG_NOTICE, false, false,
 									);
@@ -1816,7 +1856,7 @@ impl LXMRouter {
 								}
 							} else {
 								log(
-									&format!("[POB][{}] DIRECT link PENDING (status={}), waiting", message_label, status),
+									format!("[POB][{}] DIRECT link PENDING (status={}), waiting", message_label, status),
 									LOG_NOTICE, false, false,
 								);
 							}
@@ -1835,11 +1875,11 @@ impl LXMRouter {
 											// fresh announce so the relay refreshes while the LRREQ is
 											// in flight.  If LRREQ succeeds, PATH_REQ is a cheap extra.
 											Transport::request_path(&dest_hash, None, None, None, None);
-											log(&format!("[POB][{}] DIRECT no link → establishing link (attempt {})", message_label, lxm.delivery_attempts), LOG_NOTICE, false, false);
+											log(format!("[POB][{}] DIRECT no link → establishing link (attempt {})", message_label, lxm.delivery_attempts), LOG_NOTICE, false, false);
 											let destination = match Destination::from_destination_hash(&dest_hash, "lxmf", &["delivery"]) {
 												Ok(d) => d,
 												Err(e) => {
-													log(&format!("[POB][{}] DIRECT dest resolve failed: {}", message_label, e), LOG_ERROR, false, false);
+													log(format!("[POB][{}] DIRECT dest resolve failed: {}", message_label, e), LOG_ERROR, false, false);
 													// Will retry on next process_outbound cycle
 													continue;
 												}
@@ -1865,23 +1905,23 @@ impl LXMRouter {
 													let label_for_thread = message_label.to_string();
 													std::thread::spawn(move || {
 														if let Err(e) = handle.initiate() {
-															log(&format!("[POB][{}] DIRECT link initiate failed: {}", label_for_thread, e), LOG_ERROR, false, false);
+															log(format!("[POB][{}] DIRECT link initiate failed: {}", label_for_thread, e), LOG_ERROR, false, false);
 														}
 													});
 													lxm.progress = 0.03;
 												}
 												Err(e) => {
-													log(&format!("[POB][{}] DIRECT Link::new_outbound failed: {}", message_label, e), LOG_ERROR, false, false);
+													log(format!("[POB][{}] DIRECT Link::new_outbound failed: {}", message_label, e), LOG_ERROR, false, false);
 												}
 											}
 										} else {
-											log(&format!("[POB][{}] DIRECT no link, no path → requesting", message_label), LOG_NOTICE, false, false);
+											log(format!("[POB][{}] DIRECT no link, no path → requesting", message_label), LOG_NOTICE, false, false);
 											Transport::request_path(&dest_hash, None, None, None, None);
 											lxm.next_delivery_attempt = Some(now() + Self::PATH_REQUEST_WAIT);
 											lxm.progress = 0.01;
 										}
 									} else {
-										log(&format!("[POB][{}] DIRECT max attempts reached", message_label), LOG_NOTICE, false, false);
+										log(format!("[POB][{}] DIRECT max attempts reached", message_label), LOG_NOTICE, false, false);
 										self.fail_message(&mut lxm);
 										remove = true;
 									}
@@ -1912,12 +1952,12 @@ impl LXMRouter {
 											Some(pdata) => self.upload_via_carrier(&carrier, &message, &mut lxm, pdata, &message_label),
 											None => match lxm.make_propagation_packed() {
 												Ok(()) => {
-													log(&format!("[POB][{}] PROPAGATED re-packed from DIRECT — retrying", message_label), LOG_NOTICE, false, false);
+													log(format!("[POB][{}] PROPAGATED re-packed from DIRECT — retrying", message_label), LOG_NOTICE, false, false);
 													lxm.state = LXMessage::OUTBOUND;
 													lxm.next_delivery_attempt = None;
 												}
 												Err(e) => {
-													log(&format!("[POB][{}] PROPAGATED make_propagation_packed failed: {} — failing message", message_label, e), LOG_ERROR, false, false);
+													log(format!("[POB][{}] PROPAGATED make_propagation_packed failed: {} — failing message", message_label, e), LOG_ERROR, false, false);
 													self.fail_message(&mut lxm);
 													remove = true;
 												}
@@ -1955,14 +1995,14 @@ impl LXMRouter {
 												true,
 												Arc::new(move || {
 													mark_propagated_shared(&msg_ok);
-													log(&format!("[POB][{}] PROPAGATED proved by propagation node → SENT", label_ok), LOG_NOTICE, false, false);
+													log(format!("[POB][{}] PROPAGATED proved by propagation node → SENT", label_ok), LOG_NOTICE, false, false);
 													let _ = wake_ok.send(());
 												}),
 												Arc::new(move || {
 													propagation_packet_timed_out_shared(&msg_fail);
 													let torn_down = AppLinks::teardown_held_link(&node_fail);
 													log(
-														&format!("[POB][{}] PROPAGATED not proved (receipt timed out or Resource failed) → OUTBOUND, propagation link torn down={}", label_fail, torn_down),
+														format!("[POB][{}] PROPAGATED not proved (receipt timed out or Resource failed) → OUTBOUND, propagation link torn down={}", label_fail, torn_down),
 														LOG_NOTICE, false, false,
 													);
 													let _ = wake_fail.send(());
@@ -1973,12 +2013,12 @@ impl LXMRouter {
 											);
 											match queued {
 												Ok(()) => {
-													log(&format!("[POB][{}] PROPAGATED queued on persistent app-link, awaiting proof", message_label), LOG_NOTICE, false, false);
+													log(format!("[POB][{}] PROPAGATED queued on persistent app-link, awaiting proof", message_label), LOG_NOTICE, false, false);
 													lxm.state = LXMessage::SENDING;
 													lxm.progress = start_progress;
 												}
 												Err(e) => {
-													log(&format!("[POB][{}] PROPAGATED send failed: {}", message_label, e), LOG_NOTICE, false, false);
+													log(format!("[POB][{}] PROPAGATED send failed: {}", message_label, e), LOG_NOTICE, false, false);
 													lxm.state = LXMessage::OUTBOUND;
 													lxm.delivery_attempts += 1;
 													lxm.next_delivery_attempt = Some(now() + Self::DELIVERY_RETRY_WAIT);
@@ -1987,12 +2027,12 @@ impl LXMRouter {
 										} else {
 											match lxm.make_propagation_packed() {
 												Ok(()) => {
-													log(&format!("[POB][{}] PROPAGATED re-packed from DIRECT — retrying", message_label), LOG_NOTICE, false, false);
+													log(format!("[POB][{}] PROPAGATED re-packed from DIRECT — retrying", message_label), LOG_NOTICE, false, false);
 													lxm.state = LXMessage::OUTBOUND;
 													lxm.next_delivery_attempt = None;
 												}
 												Err(e) => {
-													log(&format!("[POB][{}] PROPAGATED make_propagation_packed failed: {} — failing message", message_label, e), LOG_ERROR, false, false);
+													log(format!("[POB][{}] PROPAGATED make_propagation_packed failed: {} — failing message", message_label, e), LOG_ERROR, false, false);
 													self.fail_message(&mut lxm);
 													remove = true;
 												}
@@ -2004,18 +2044,18 @@ impl LXMRouter {
 									if lxm.next_delivery_attempt.map(|t| now() > t).unwrap_or(true) {
 										match status {
 											rns_app_links::APP_LINK_PATH_REQUESTED => {
-												log(&format!("[POB][{}] PROPAGATED waiting for persistent propagation path", message_label), LOG_DEBUG, false, false);
+												log(format!("[POB][{}] PROPAGATED waiting for persistent propagation path", message_label), LOG_DEBUG, false, false);
 												lxm.next_delivery_attempt = Some(now() + Self::PATH_REQUEST_WAIT);
 											}
 											rns_app_links::APP_LINK_ESTABLISHING => {
-												log(&format!("[POB][{}] PROPAGATED waiting for persistent propagation link", message_label), LOG_DEBUG, false, false);
+												log(format!("[POB][{}] PROPAGATED waiting for persistent propagation link", message_label), LOG_DEBUG, false, false);
 												lxm.next_delivery_attempt = Some(now() + Self::DELIVERY_RETRY_WAIT);
 											}
 											_ => {
 												lxm.delivery_attempts += 1;
 												if lxm.delivery_attempts <= Self::MAX_DELIVERY_ATTEMPTS {
 													log(
-														&format!("[POB][{}] PROPAGATED opening persistent propagation app-link (attempt {}, status={})", message_label, lxm.delivery_attempts, status),
+														format!("[POB][{}] PROPAGATED opening persistent propagation app-link (attempt {}, status={})", message_label, lxm.delivery_attempts, status),
 														LOG_NOTICE,
 														false,
 														false,
@@ -2027,7 +2067,7 @@ impl LXMRouter {
 													});
 													propagation_links_to_open.push((node_hash.clone(), message_label.clone()));
 												} else {
-													log(&format!("[POB][{}] PROPAGATED max attempts reached", message_label), LOG_NOTICE, false, false);
+													log(format!("[POB][{}] PROPAGATED max attempts reached", message_label), LOG_NOTICE, false, false);
 													self.fail_message(&mut lxm);
 													remove = true;
 												}
@@ -2035,7 +2075,7 @@ impl LXMRouter {
 										}
 									} else {
 										log(
-											&format!("Persistent propagation app-link to {} not yet ready, waiting for retry", prettyhexrep(&node_hash)),
+											format!("Persistent propagation app-link to {} not yet ready, waiting for retry", prettyhexrep(&node_hash)),
 											LOG_DEBUG,
 											false,
 											false,
@@ -2081,14 +2121,14 @@ impl LXMRouter {
 		for (node_hash, message_label) in propagation_links_to_open {
 			self.watched_destinations.insert(node_hash.clone());
 			AppLinks::open_persistent(&node_hash, APP_NAME, &["propagation"]);
-			log(&format!("[POB][{}] requested persistent propagation app-link", message_label), LOG_DEBUG, false, false);
+			log(format!("[POB][{}] requested persistent propagation app-link", message_label), LOG_DEBUG, false, false);
 		}
 
 		// Set up backchannel delivery callbacks on any outbound links
 		// that just had messages DELIVERED
 		for (link, dest_hash) in backchannel_setup_links {
 			self.delivery_link_established(link);
-			log(&format!(
+			log(format!(
 				"Set up backchannel delivery callbacks on outbound link to {}",
 				hexrep(&dest_hash, false)
 			), LOG_NOTICE, false, false);
@@ -2176,7 +2216,7 @@ impl LXMRouter {
 				&& crate::lxmf::peer_is_distro(&destination_hash)
 			{
 				log(
-					&format!("Destination {} is a distro address (announce) — sending PROPAGATED", prettyhexrep(&destination_hash)),
+					format!("Destination {} is a distro address (announce) — sending PROPAGATED", prettyhexrep(&destination_hash)),
 					LOG_NOTICE, false, false,
 				);
 				lxm.desired_method = Some(LXMessage::PROPAGATED);
@@ -2186,7 +2226,7 @@ impl LXMRouter {
 				if let Some((_, stamp_cost)) = self.outbound_stamp_costs.get(&destination_hash) {
 					lxm.stamp_cost = Some(*stamp_cost);
 					log(
-						&format!(
+						format!(
 							"No stamp cost set on LXM to {}, autoconfigured to {}",
 							prettyhexrep(&destination_hash),
 							stamp_cost
@@ -2238,7 +2278,7 @@ impl LXMRouter {
 					}
 					Err(e) => {
 						log(
-							&format!(
+							format!(
 								"Could not resolve destination for {}: {}",
 								prettyhexrep(&destination_hash),
 								e
@@ -2253,7 +2293,7 @@ impl LXMRouter {
 
 			if lxm.packed.is_none() {
 				if let Err(e) = lxm.pack(false) {
-					log(&format!("Failed to pack message: {}", e), LOG_ERROR, false, false);
+					log(format!("Failed to pack message: {}", e), LOG_ERROR, false, false);
 					lxm.state = LXMessage::FAILED;
 				if let Some(hash) = lxm.hash.as_ref() {
 					self.fire_message_state(hash, LXMessage::FAILED);
@@ -2300,10 +2340,10 @@ impl LXMRouter {
 		// one path (e.g. propagation SENT) a failure on the other path (e.g. direct
 		// timeout) must not revert it back to FAILED.
 		if LXMessage::is_success_state(message.state) {
-			log(&format!("{} fail_message skipped — already in success state {}", message, LXMessage::state_name(message.state)), LOG_DEBUG, false, false);
+			log(format!("{} fail_message skipped — already in success state {}", message, LXMessage::state_name(message.state)), LOG_DEBUG, false, false);
 			return;
 		}
-		log(&format!("{} failed to send", message), LOG_DEBUG, false, false);
+		log(format!("{} failed to send", message), LOG_DEBUG, false, false);
 		message.progress = 0.0;
 		message.state = LXMessage::FAILED;
 		if let Some(hash) = message.hash.as_ref() {
@@ -2333,7 +2373,7 @@ impl LXMRouter {
 		if let Some(last_delivery) = self.available_tickets.last_deliveries.get(destination_hash) {
 			if now - *last_delivery < LXMessage::TICKET_INTERVAL as f64 {
 				log(
-					&format!("A ticket for {} was delivered recently, skipping", prettyhexrep(destination_hash)),
+					format!("A ticket for {} was delivered recently, skipping", prettyhexrep(destination_hash)),
 					LOG_DEBUG,
 					false,
 					false,
@@ -2346,7 +2386,7 @@ impl LXMRouter {
 			.available_tickets
 			.inbound
 			.entry(destination_hash.to_vec())
-			.or_insert_with(HashMap::new);
+			.or_default();
 		for ticket in inbound.values() {
 			if ticket.expires - now > LXMessage::TICKET_RENEW as f64 {
 				return Some(ticket.clone());
@@ -2367,7 +2407,7 @@ impl LXMRouter {
 	pub fn remember_ticket(&mut self, destination_hash: &[u8], ticket_entry: &TicketEntry) {
 		let expires = ticket_entry.expires - now();
 		log(
-			&format!(
+			format!(
 				"Remembering ticket for {}, expires in {}",
 				prettyhexrep(destination_hash),
 				prettytime(expires, false, false)
@@ -2400,15 +2440,15 @@ impl LXMRouter {
 		timestamp: f64,
 		propagation_transfer_limit: f64,
 		propagation_sync_limit: Option<f64>,
-		propagation_stamp_cost: u32,
-		propagation_stamp_cost_flexibility: u32,
-		peering_cost: u32,
+		propagation_stamp_cost: f64,
+		propagation_stamp_cost_flexibility: f64,
+		peering_cost: f64,
 		metadata: Vec<u8>,
 	) {
 		if peering_cost > self.max_peering_cost {
 			if self.peers.contains_key(&destination_hash) {
 				log(
-					&format!(
+					format!(
 						"Peer {} increased peering cost beyond local maximum, breaking peering",
 						prettyhexrep(&destination_hash)
 					),
@@ -2419,7 +2459,7 @@ impl LXMRouter {
 				self.unpeer(destination_hash, Some(timestamp));
 			} else {
 				log(
-					&format!(
+					format!(
 						"Not peering with {}, cost {} exceeds max {}",
 						prettyhexrep(&destination_hash),
 						peering_cost,
@@ -2448,7 +2488,7 @@ impl LXMRouter {
 					peer.propagation_transfer_limit = Some(propagation_transfer_limit);
 					peer.propagation_sync_limit = propagation_sync_limit.or(Some(propagation_transfer_limit));
 					log(
-						&format!("Peering config updated for {}", prettyhexrep(&destination_hash)),
+						format!("Peering config updated for {}", prettyhexrep(&destination_hash)),
 						LOG_VERBOSE,
 						false,
 						false,
@@ -2456,7 +2496,7 @@ impl LXMRouter {
 				}
 			}
 		} else if self.peers.len() < self.max_peers {
-			let router_weak = self.self_handle.clone().unwrap_or_else(Weak::new);
+			let router_weak = self.self_handle.clone().unwrap_or_default();
 			let mut peer = LXMPeer::new(router_weak, destination_hash.clone(), self.default_sync_strategy);
 			peer.alive = true;
 			peer.metadata = Some(metadata.clone());
@@ -2473,7 +2513,7 @@ impl LXMRouter {
 			}
 			self.peers.insert(destination_hash.clone(), peer_arc);
 			log(
-				&format!("Peered with {}", prettyhexrep(&destination_hash)),
+				format!("Peered with {}", prettyhexrep(&destination_hash)),
 				LOG_NOTICE,
 				false,
 				false,
@@ -2487,7 +2527,7 @@ impl LXMRouter {
 		if let Some(peer_arc) = peer_arc {
 			let should_remove = if let Ok(peer) = peer_arc.lock() {
 				if timestamp >= peer.peering_timebase {
-					log(&format!("Broke peering with {}", peer), LOG_NOTICE, false, false);
+					log(format!("Broke peering with {}", peer), LOG_NOTICE, false, false);
 					true
 				} else {
 					false
@@ -2501,6 +2541,7 @@ impl LXMRouter {
 		}
 	}
 
+	#[allow(clippy::modulo_one)]
 	pub fn jobs(&mut self) {
 		if self.exit_handler_running {
 			return;
@@ -2508,11 +2549,11 @@ impl LXMRouter {
 
 		self.processing_count += 1;
 
-		if self.processing_count % Self::JOB_OUTBOUND_INTERVAL == 0 {
+		if self.processing_count.is_multiple_of(Self::JOB_OUTBOUND_INTERVAL) {
 			self.process_outbound();
 		}
 
-		if self.processing_count % Self::JOB_STAMPS_INTERVAL == 0 {
+		if self.processing_count.is_multiple_of(Self::JOB_STAMPS_INTERVAL) {
 			if let Some(router_weak) = self.self_handle.clone() {
 				thread::spawn(move || {
 					if let Some(router_arc) = router_weak.upgrade() {
@@ -2524,27 +2565,27 @@ impl LXMRouter {
 			}
 		}
 
-		if self.processing_count % Self::JOB_LINKS_INTERVAL == 0 {
+		if self.processing_count.is_multiple_of(Self::JOB_LINKS_INTERVAL) {
 			self.clean_links();
 		}
 
-		if self.processing_count % Self::JOB_TRANSIENT_INTERVAL == 0 {
+		if self.processing_count.is_multiple_of(Self::JOB_TRANSIENT_INTERVAL) {
 			self.clean_transient_id_caches();
 		}
 
-		if self.processing_count % Self::JOB_STORE_INTERVAL == 0 && self.propagation_node {
+		if self.processing_count.is_multiple_of(Self::JOB_STORE_INTERVAL) && self.propagation_node {
 			self.clean_message_store();
 		}
 
-		if self.processing_count % Self::JOB_PEERINGEST_INTERVAL == 0 && self.propagation_node {
+		if self.processing_count.is_multiple_of(Self::JOB_PEERINGEST_INTERVAL) && self.propagation_node {
 			self.flush_queues();
 		}
 
-		if self.processing_count % Self::JOB_ROTATE_INTERVAL == 0 && self.propagation_node {
+		if self.processing_count.is_multiple_of(Self::JOB_ROTATE_INTERVAL) && self.propagation_node {
 			self.rotate_peers();
 		}
 
-		if self.processing_count % Self::JOB_PEERSYNC_INTERVAL == 0 {
+		if self.processing_count.is_multiple_of(Self::JOB_PEERSYNC_INTERVAL) {
 			if self.propagation_node {
 				self.sync_peers();
 			}
@@ -2587,7 +2628,7 @@ impl LXMRouter {
 
 		let stamp_costs_path = format!("{}/outbound_stamp_costs", self.storagepath);
 		if let Ok(data) = fs::read(&stamp_costs_path) {
-			match rmp_serde::from_slice::<HashMap<Vec<u8>, (f64, u32)>>(&data) {
+			match rmp_serde::from_slice::<HashMap<Vec<u8>, (f64, f64)>>(&data) {
 				Ok(map) => {
 					self.outbound_stamp_costs = map;
 				}
@@ -2631,9 +2672,12 @@ impl LXMRouter {
 			if AppLinks::contains(link_hash.as_slice()) {
 				continue;
 			}
-			if link_arc.no_data_for().map(|n| n as f64 > Self::LINK_MAX_INACTIVITY).unwrap_or(false) {
-					closed_links.push(link_hash.clone());
-				}
+			// LXMF 1.3.2 (ff483c7): only tear down ACTIVE links on inactivity; never pending links.
+			if link_arc.status() == reticulum_rust::link::STATE_ACTIVE
+				&& link_arc.no_data_for().map(|n| n as f64 > Self::LINK_MAX_INACTIVITY).unwrap_or(false)
+			{
+				closed_links.push(link_hash.clone());
+			}
 		}
 
 		for link_hash in closed_links.iter() {
@@ -2691,7 +2735,7 @@ impl LXMRouter {
 		for transient_id in removed.drain(..) {
 			self.locally_delivered_transient_ids.remove(&transient_id);
 			log(
-				&format!("Cleaned {} from local delivery cache", prettyhexrep(&transient_id)),
+				format!("Cleaned {} from local delivery cache", prettyhexrep(&transient_id)),
 				LOG_DEBUG,
 				false,
 				false,
@@ -2707,7 +2751,7 @@ impl LXMRouter {
 		for transient_id in removed {
 			self.locally_processed_transient_ids.remove(&transient_id);
 			log(
-				&format!("Cleaned {} from locally processed cache", prettyhexrep(&transient_id)),
+				format!("Cleaned {} from locally processed cache", prettyhexrep(&transient_id)),
 				LOG_DEBUG,
 				false,
 				false,
@@ -2744,7 +2788,7 @@ impl LXMRouter {
 		let now_ts = now();
 		let mut removed = HashMap::new();
 		for (transient_id, entry) in self.propagation_entries.iter() {
-			let filename = match entry.filepath.split('/').last() {
+			let filename = match entry.filepath.split('/').next_back() {
 				Some(name) => name,
 				None => {
 					removed.insert(transient_id.clone(), entry.filepath.clone());
@@ -2754,14 +2798,14 @@ impl LXMRouter {
 			let parts: Vec<&str> = filename.split('_').collect();
 			let parsed = if parts.len() == 3 {
 				let ts = parts[1].parse::<f64>().ok();
-				let stamp = parts[2].parse::<u32>().ok();
+				let stamp = parts[2].parse::<f64>().ok();
 				let hash_len = parts[0].len() == (HASHLENGTH / 8) * 2;
 				(ts, stamp, hash_len)
 			} else {
 				(None, None, false)
 			};
 			let purge = match parsed {
-				(Some(ts), Some(stamp), true) => ts + Self::MESSAGE_EXPIRY < now_ts || stamp != entry.stamp_value,
+				(Some(ts), Some(stamp), true) => ts + Self::MESSAGE_EXPIRY < now_ts || (stamp - entry.stamp_value).abs() > 1e-6,
 				_ => true,
 			};
 			if purge {
@@ -2779,7 +2823,7 @@ impl LXMRouter {
 
 		if removed_count > 0 {
 			log(
-				&format!("Cleaned {} entries from the message store", removed_count),
+				format!("Cleaned {} entries from the message store", removed_count),
 				LOG_VERBOSE,
 				false,
 				false,
@@ -3000,7 +3044,7 @@ impl LXMRouter {
 
 		if dropped > 0 {
 			log(
-				&format!("Dropped {} low acceptance rate peer(s)", dropped),
+				format!("Dropped {} low acceptance rate peer(s)", dropped),
 				LOG_DEBUG,
 				false,
 				false,
@@ -3056,14 +3100,14 @@ impl LXMRouter {
 			}
 
 			log(
-				&format!("Selecting peer to sync from {} waiting peers", waiting.len()),
+				format!("Selecting peer to sync from {} waiting peers", waiting.len()),
 				LOG_DEBUG,
 				false,
 				false,
 			);
 		} else if !unresponsive.is_empty() {
 			log(
-				&format!("No active peers available, selecting from {} unresponsive peers", unresponsive.len()),
+				format!("No active peers available, selecting from {} unresponsive peers", unresponsive.len()),
 				LOG_DEBUG,
 				false,
 				false,
@@ -3084,7 +3128,7 @@ impl LXMRouter {
 		for peer_id in culled {
 			self.peers.remove(&peer_id);
 			log(
-				&format!("Removing peer {} due to excessive unreachability", prettyhexrep(&peer_id)),
+				format!("Removing peer {} due to excessive unreachability", prettyhexrep(&peer_id)),
 				LOG_WARNING,
 				false,
 				false,
@@ -3159,15 +3203,12 @@ impl LXMRouter {
 				if let Some(cost) = target_cost {
 					message.propagation_cost_wait_started = None;
 					let _prop_start = std::time::Instant::now();
-					if let Ok(stamp) = message.get_propagation_stamp(cost) {
-						if let Some(stamp) = stamp {
-							message.propagation_stamp = Some(stamp);
-							message.defer_propagation_stamp = false;
-							message.packed = None;
-							let _ = message.pack(false);
-							propagation_ok = true;
-						}
-					} else {
+					if let Ok(Some(stamp)) = message.get_propagation_stamp(cost) {
+						message.propagation_stamp = Some(stamp);
+						message.defer_propagation_stamp = false;
+						message.packed = None;
+						let _ = message.pack(false);
+						propagation_ok = true;
 					}
 				}
 				if !propagation_ok {
@@ -3246,7 +3287,7 @@ impl LXMRouter {
 		None
 	}
 
-	pub fn get_outbound_lxm_stamp_cost(&self, lxm_hash: &[u8]) -> Option<u32> {
+	pub fn get_outbound_lxm_stamp_cost(&self, lxm_hash: &[u8]) -> Option<f64> {
 		for message in self.pending_outbound.iter() {
 			if let Ok(lxm) = message.lock() {
 				if lxm.hash.as_deref() == Some(lxm_hash) {
@@ -3264,7 +3305,7 @@ impl LXMRouter {
 		None
 	}
 
-	pub fn get_outbound_lxm_propagation_stamp_cost(&self, lxm_hash: &[u8]) -> Option<u32> {
+	pub fn get_outbound_lxm_propagation_stamp_cost(&self, lxm_hash: &[u8]) -> Option<f64> {
 		for message in self.pending_outbound.iter() {
 			if let Ok(lxm) = message.lock() {
 				if lxm.hash.as_deref() == Some(lxm_hash) {
@@ -3282,6 +3323,7 @@ impl LXMRouter {
 		None
 	}
 
+	#[allow(dead_code)]
 	fn establish_outbound_propagation_link(&mut self, node_hash: &[u8], reenter_sync: bool) -> Result<(), String> {
 		if let Some(link) = self.outbound_propagation_link.as_ref() {
 			let same_destination = link
@@ -3352,7 +3394,7 @@ impl LXMRouter {
 			// NEVER REMOVE EVER — see DESIGN_PRINCIPLES.md §1
 			Transport::synthesize_tunnel_all_tcp();
 			if let Err(e) = handle.initiate() {
-				log(&format!("[PSYNC] propagation link initiate failed: {}", e), LOG_ERROR, false, false);
+				log(format!("[PSYNC] propagation link initiate failed: {}", e), LOG_ERROR, false, false);
 				if let Some(router_arc) = initiate_router_weak.as_ref().and_then(|w| w.upgrade()) {
 					if let Ok(mut router) = router_arc.lock() {
 						router.outbound_propagation_link = None;
@@ -3414,7 +3456,7 @@ impl LXMRouter {
 		}
 		if changed {
 			match node {
-				Some(node) => log(&format!("[PSYNC] propagation carrier installed for {}: no link to its lxmf.propagation", prettyhexrep(&node)), LOG_NOTICE, false, false),
+				Some(node) => log(format!("[PSYNC] propagation carrier installed for {}: no link to its lxmf.propagation", prettyhexrep(&node)), LOG_NOTICE, false, false),
 				None => log("[PSYNC] propagation carrier removed", LOG_NOTICE, false, false),
 			}
 		}
@@ -3448,25 +3490,25 @@ impl LXMRouter {
 		let label = message_label.to_string();
 		lxm.state = LXMessage::SENDING;
 		lxm.progress = start_progress;
-		log(&format!("[POB][{}] PROPAGATED uploading {} bytes on the carrier, awaiting its outcome", message_label, pdata.len()), LOG_NOTICE, false, false);
+		log(format!("[POB][{}] PROPAGATED uploading {} bytes on the carrier, awaiting its outcome", message_label, pdata.len()), LOG_NOTICE, false, false);
 		(carrier.upload)(pdata, Box::new(move |outcome| {
 			match outcome {
 				CarriedUpload::Held => {
 					mark_propagated_shared(&msg);
-					log(&format!("[POB][{}] PROPAGATED held by propagation node → SENT", label), LOG_NOTICE, false, false);
+					log(format!("[POB][{}] PROPAGATED held by propagation node → SENT", label), LOG_NOTICE, false, false);
 				}
 				CarriedUpload::Refused(code) => {
 					if let Ok(mut message) = msg.lock() {
 						message.state = LXMessage::REJECTED;
 					}
-					log(&format!("[POB][{}] Message rejected by propagation node (0x{:02x})", label, code), LOG_ERROR, false, false);
+					log(format!("[POB][{}] Message rejected by propagation node (0x{:02x})", label, code), LOG_ERROR, false, false);
 				}
 				CarriedUpload::NotProved => {
 					propagation_packet_timed_out_shared(&msg);
 					if let Ok(mut message) = msg.lock() {
 						message.next_delivery_attempt = Some(now() + Self::DELIVERY_RETRY_WAIT);
 					}
-					log(&format!("[POB][{}] PROPAGATED upload not proved → OUTBOUND", label), LOG_NOTICE, false, false);
+					log(format!("[POB][{}] PROPAGATED upload not proved → OUTBOUND", label), LOG_NOTICE, false, false);
 				}
 			}
 			let _ = wake.send(());
@@ -3482,22 +3524,14 @@ impl LXMRouter {
 		self.get_outbound_propagation_node()
 	}
 
-	fn get_outbound_propagation_cost(&self) -> Option<u32> {
+	fn get_outbound_propagation_cost(&self) -> Option<f64> {
 		// An upload by the carrier goes at the cost the carrier gives.
 		if let Some(carrier) = self.carrier() {
 			return Some(carrier.stamp_cost);
 		}
 		let pn_hash = self.outbound_propagation_node.clone()?;
 		let target_cost = Identity::recall_app_data(&pn_hash)
-			.and_then(|data| if pn_announce_data_is_valid(&data) { Self::decode_value(&data) } else { None })
-			.and_then(|value| match value {
-				Value::Array(values) => values.get(5).cloned(),
-				_ => None,
-			})
-			.and_then(|value| match value {
-				Value::Array(costs) => costs.get(0).and_then(cost_from_value).map(|v| v as u32),
-				_ => None,
-			});
+			.and_then(|data| crate::lxmf::pn_stamp_cost_from_app_data(Some(&data)));
 
 		if target_cost.is_none() {
 			// LXMF/LXMRouter.py get_outbound_propagation_cost(): request the
@@ -3599,7 +3633,18 @@ impl LXMRouter {
 		&mut self,
 		identity: Identity,
 		display_name: Option<String>,
-		stamp_cost: Option<u32>,
+		stamp_cost: Option<f64>,
+	) -> Result<Destination, String> {
+		self.register_delivery_identity_with_stamp_value(identity, display_name, stamp_cost, None)
+	}
+
+	/// Register a delivery identity with an optional RNS 1.6.2 destination stamp value (`442dda3`).
+	pub fn register_delivery_identity_with_stamp_value(
+		&mut self,
+		identity: Identity,
+		display_name: Option<String>,
+		stamp_cost: Option<f64>,
+		stamp_value: Option<f64>,
 	) -> Result<Destination, String> {
 		if !self.delivery_destinations.is_empty() {
 			return Err("Currently only one delivery identity is supported per LXMF router instance".to_string());
@@ -3625,9 +3670,9 @@ impl LXMRouter {
 
 		// Enable ratchets
 		let ratchet_file = format!("{}/{}.ratchets", self.ratchetpath, hexrep(&delivery_destination.hash, false));
-		log(&format!("[RATCHET] enable_ratchets: path={} exists={}", ratchet_file, std::path::Path::new(&ratchet_file).exists()), LOG_NOTICE, false, false);
+		log(format!("[RATCHET] enable_ratchets: path={} exists={}", ratchet_file, std::path::Path::new(&ratchet_file).exists()), LOG_NOTICE, false, false);
 		let ratchet_result = delivery_destination.enable_ratchets(ratchet_file);
-		log(&format!("[RATCHET] enable_ratchets result: {:?} loaded_count={}", ratchet_result,
+		log(format!("[RATCHET] enable_ratchets result: {:?} loaded_count={}", ratchet_result,
 			delivery_destination.ratchets.as_ref().map(|r| r.len()).unwrap_or(0)), LOG_NOTICE, false, false);
 
 		if self.enforce_ratchets {
@@ -3637,6 +3682,10 @@ impl LXMRouter {
 		// LXMF delivery destinations should always prove packets so senders
 		// receive delivery confirmations. In Python this is set by the caller
 		// on a shared reference, but in Rust we clone, so set it before cloning.
+		if let Some(val) = stamp_value {
+			delivery_destination.set_value(val);
+		}
+		delivery_destination.set_link_cost(Self::DELIVERY_LINK_COST);
 		let _ = delivery_destination.set_proof_strategy(PROVE_ALL);
 
 		// Note: display_name is not a field on Destination in Rust implementation
@@ -3705,7 +3754,7 @@ impl LXMRouter {
 				destination.set_ratchets_mirror_path(mirror.clone());
 			}
 			if !Transport::set_registered_ratchets_mirror_path(&hash, mirror) {
-				log(&format!("[RATCHET] mirror: delivery destination {} is not registered with Transport", hexrep(&hash, false)), LOG_ERROR, false, false);
+				log(format!("[RATCHET] mirror: delivery destination {} is not registered with Transport", hexrep(&hash, false)), LOG_ERROR, false, false);
 			}
 		}
 	}
@@ -3728,7 +3777,7 @@ impl LXMRouter {
 				destination.set_ratchets_frozen(frozen);
 			}
 			if !Transport::set_registered_ratchets_frozen(&hash, frozen) {
-				log(&format!("[RATCHET] freeze: delivery destination {} is not registered with Transport", hexrep(&hash, false)), LOG_ERROR, false, false);
+				log(format!("[RATCHET] freeze: delivery destination {} is not registered with Transport", hexrep(&hash, false)), LOG_ERROR, false, false);
 			}
 		}
 	}
@@ -3783,7 +3832,7 @@ impl LXMRouter {
 	pub fn peer_link_status(&self, dest_hash: &[u8]) -> u8 {
 		let inbound = AppLinks::get_inbound_handle(dest_hash);
 		let link_arc = self.outbound_links.get(dest_hash)
-			.or_else(|| inbound.as_ref());
+			.or(inbound.as_ref());
 		match link_arc {
 			None => 0,
 			Some(arc) => {
@@ -3969,12 +4018,15 @@ impl LXMRouter {
 	}
 
 
-	pub fn set_inbound_stamp_cost(&mut self, destination_hash: &[u8], stamp_cost: Option<u32>) -> bool {
+	pub fn set_inbound_stamp_cost(&mut self, destination_hash: &[u8], stamp_cost: Option<f64>) -> bool {
 		if self.delivery_destinations.contains_key(destination_hash) {
 			if let Some(cost) = stamp_cost {
-				if cost >= 1 && cost < 255 {
-					self.delivery_stamp_costs.insert(destination_hash.to_vec(), cost);
-				} else if cost < 1 {
+				if cost.is_finite() && cost > 0.0 && cost < reticulum_rust::transport::STAMP_COST_CAP {
+					self.delivery_stamp_costs.insert(
+						destination_hash.to_vec(),
+						crate::lx_stamper::quantize_cost(cost),
+					);
+				} else if cost <= 0.0 {
 					self.delivery_stamp_costs.remove(destination_hash);
 				} else {
 					return false;
@@ -4006,10 +4058,10 @@ impl LXMRouter {
 		allow_duplicate: bool,
 		propagated_transient_id: Option<Vec<u8>>,
 	) -> bool {
-		log(&format!("[LXMF-DELIVERY] enter data_len={} method={:?} dest_type={:?}", lxmf_data.len(), method, destination_type), LOG_NOTICE, false, false);
+		log(format!("[LXMF-DELIVERY] enter data_len={} method={:?} dest_type={:?}", lxmf_data.len(), method, destination_type), LOG_NOTICE, false, false);
 		let mut message = match LXMessage::unpack_from_bytes(lxmf_data, method) {
 			Ok(msg) => {
-				log(&format!("[LXMF-DELIVERY] unpacked OK source={} dest={}", hexrep(&msg.source_hash, false), hexrep(&msg.destination_hash, false)), LOG_NOTICE, false, false);
+				log(format!("[LXMF-DELIVERY] unpacked OK source={} dest={}", hexrep(&msg.source_hash, false), hexrep(&msg.destination_hash, false)), LOG_NOTICE, false, false);
 				msg
 			}
 			Err(e) => {
@@ -4017,7 +4069,7 @@ impl LXMRouter {
 				// logged its one line already.
 				if !crate::msgpack_keys::is_refusal(&e) {
 					log(
-						&format!("[LXMF-DELIVERY] unpack FAILED: {}", e),
+						format!("[LXMF-DELIVERY] unpack FAILED: {}", e),
 						LOG_NOTICE,
 						false,
 						false,
@@ -4026,6 +4078,24 @@ impl LXMRouter {
 				return false;
 			}
 		};
+
+		// LXMF 1.3.2: drop messages from blackholed source identities.
+		if let Some(source_id) = Identity::recall(&message.source_hash) {
+			if let Some(ref id_hash) = source_id.hash {
+				if Transport::is_blackholed(id_hash) {
+					log(
+						format!(
+							"Dropping LXM from blackholed identity {}",
+							hexrep(id_hash, false)
+						),
+						LOG_DEBUG,
+						false,
+						false,
+					);
+					return false;
+				}
+			}
+		}
 
 		if ratchet_id.is_some() && message.ratchet_id.is_none() {
 			message.ratchet_id = ratchet_id;
@@ -4071,7 +4141,7 @@ impl LXMRouter {
 		if self.delivery_destinations.contains_key(&message.destination_hash) {
 			if let Some(&required_stamp_cost) = self.delivery_stamp_costs.get(&message.destination_hash) {
 				let destination_tickets = self.get_inbound_tickets(&message.source_hash);
-				let tickets_vec: Option<Vec<Vec<u8>>> = destination_tickets.map(|tickets| tickets.clone());
+				let tickets_vec: Option<Vec<Vec<u8>>> = destination_tickets;
 
 				message.stamp_checked = true;
 				message.stamp_valid = message.validate_stamp(required_stamp_cost, tickets_vec.as_deref());
@@ -4079,26 +4149,24 @@ impl LXMRouter {
 				if !message.stamp_valid {
 					if no_stamp_enforcement {
 						log(
-							&format!(
-								"Received message with invalid stamp, but allowing anyway (enforcement disabled temporarily)"
-							),
+							"Received message with invalid stamp, but allowing anyway (enforcement disabled temporarily)",
 							LOG_NOTICE,
 							false,
 							false,
 						);
 					} else if self.enforce_stamps {
-						log(&format!("Dropping message with invalid stamp"), LOG_NOTICE, false, false);
+						log("Dropping message with invalid stamp", LOG_NOTICE, false, false);
 						return false;
 					} else {
 						log(
-							&format!("Received message with invalid stamp, but allowing anyway (enforcement disabled)"),
+							"Received message with invalid stamp, but allowing anyway (enforcement disabled)",
 							LOG_NOTICE,
 							false,
 							false,
 						);
 					}
 				} else {
-					log(&format!("Received message with valid stamp"), LOG_DEBUG, false, false);
+					log("Received message with valid stamp", LOG_DEBUG, false, false);
 				}
 			}
 		}
@@ -4133,7 +4201,7 @@ impl LXMRouter {
 		// Check if sender is ignored
 		if self.ignored_list.contains(&message.source_hash) {
 			log(
-				&format!("Ignored message from {}", hexrep(&message.source_hash, false)),
+				format!("Ignored message from {}", hexrep(&message.source_hash, false)),
 				LOG_DEBUG,
 				false,
 				false,
@@ -4145,7 +4213,7 @@ impl LXMRouter {
 		if !allow_duplicate {
 			if let Some(hash) = &message.hash {
 				if self.has_message(hash) {
-					log(&format!("Ignored duplicate message"), LOG_DEBUG, false, false);
+					log("Ignored duplicate message", LOG_DEBUG, false, false);
 					return false;
 				} else {
 					self.locally_delivered_transient_ids.insert(hash.clone(), now());
@@ -4157,7 +4225,7 @@ impl LXMRouter {
 			&& !self.delivery_allowed_list.contains(&message.source_hash)
 		{
 			log(
-				&format!("Dropped message from non-allowlisted source {}", hexrep(&message.source_hash, false)),
+				format!("Dropped message from non-allowlisted source {}", hexrep(&message.source_hash, false)),
 				LOG_DEBUG,
 				false,
 				false,
@@ -4171,7 +4239,7 @@ impl LXMRouter {
 				callback(&message);
 			})) {
 				log(
-					&format!("Error in delivery callback: {:?}", e),
+					format!("Error in delivery callback: {:?}", e),
 					LOG_ERROR,
 					false,
 					false,
@@ -4184,7 +4252,7 @@ impl LXMRouter {
 
 	/// Handle delivery packet
 	pub fn delivery_packet(&mut self, data: &[u8], packet: &Packet) {
-		log(&format!("delivery_packet received: data_len={} dest_type={:?} dest_hash={}",
+		log(format!("delivery_packet received: data_len={} dest_type={:?} dest_hash={}",
 			data.len(),
 			packet.destination_type,
 			packet.destination_hash.as_ref().map(|h| hexrep(h, false)).unwrap_or_default()
@@ -4251,7 +4319,7 @@ impl LXMRouter {
 	pub fn delivery_link_established(&mut self, link: LinkHandle) {
 		let link_id_hex = hexrep(&link.link_id(), false);
 		let is_initiator = link.initiator;
-		log(&format!("delivery_link_established: link={} initiator={}", link_id_hex, is_initiator), LOG_NOTICE, false, false);
+		log(format!("delivery_link_established: link={} initiator={}", link_id_hex, is_initiator), LOG_NOTICE, false, false);
 		link.set_track_phy_stats(true);
 
 		// Set packet callback (via set_packet_callback so any early-arrival
@@ -4286,7 +4354,7 @@ impl LXMRouter {
 
 		let resource_started_cb = Arc::new(move |_resource: Arc<Mutex<Resource>>| {
 			log(
-				&format!("Transfer began for LXMF delivery resource"),
+				"Transfer began for LXMF delivery resource",
 				LOG_DEBUG,
 				false,
 				false,
@@ -4331,7 +4399,7 @@ impl LXMRouter {
 
 		if size > limit {
 			log(
-				&format!(
+				format!(
 					"Rejecting incoming LXMF delivery resource of {} bytes (exceeds limit of {} bytes)",
 					size, limit
 				),
@@ -4348,7 +4416,7 @@ impl LXMRouter {
 	/// Handle delivery resource conclusion
 	pub fn delivery_resource_concluded(&mut self, resource: Arc<Mutex<Resource>>) {
 		if let Ok(res) = resource.lock() {
-			log(&format!("LXMF delivery resource concluded status={:?} data_len={} split={} seg={}/{}",
+			log(format!("LXMF delivery resource concluded status={:?} data_len={} split={} seg={}/{}",
 				res.status, res.data.as_ref().map(|d| d.len()).unwrap_or(0),
 				res.split, res.segment_index, res.total_segments), LOG_DEBUG, false, false);
 			if res.status == ResourceStatus::Complete {
@@ -4400,7 +4468,7 @@ impl LXMRouter {
 		if !AppLinks::contains(destination_hash.as_slice()) {
 			if let Some(old_link) = self.outbound_links.remove(&destination_hash) {
 				log(
-					&format!(
+					format!(
 						"Peer {} established backchannel; tearing down old direct link",
 						hexrep(&destination_hash, false)
 					),
@@ -4416,7 +4484,7 @@ impl LXMRouter {
 		AppLinks::register_inbound(&destination_hash, link.clone());
 
 		log(
-			&format!(
+			format!(
 				"Backchannel became available for {} on delivery link",
 				hexrep(&destination_hash, false)
 			),
@@ -4573,9 +4641,9 @@ impl LXMRouter {
 			_ => Vec::new(),
 		};
 
-		let min_accepted_cost = self
-			.propagation_stamp_cost
-			.saturating_sub(self.propagation_stamp_cost_flexibility);
+		let min_accepted_cost = (self.propagation_stamp_cost
+			- self.propagation_stamp_cost_flexibility)
+			.max(0.0);
 		let validated = lx_stamper::validate_pn_stamps(&messages, min_accepted_cost);
 
 		for validated_entry in validated.iter() {
@@ -4616,7 +4684,9 @@ impl LXMRouter {
 	/// LXMF/LXMRouter.py propagation_resource_advertised(resource): the
 	/// advertisement carries the link it arrived on.
 	pub fn propagation_resource_advertised(&self, advertisement: &ResourceAdvertisement) -> bool {
-		if self.from_static_only {
+		// LXMF 1.3.2 (6e898e6): client propagated uploads set app_flag=true and
+		// are allowed even when from_static_only is enabled.
+		if self.from_static_only && !advertisement.app_flag_set() {
 			let remote_identity = advertisement.get_link().and_then(|link| link.remote_identity().ok().flatten());
 			let remote_identity = match remote_identity {
 				Some(identity) => identity,
@@ -4635,7 +4705,7 @@ impl LXMRouter {
 		let limit = self.propagation_per_sync_limit * 1000.0;
 		if size > limit {
 			log(
-				&format!(
+				format!(
 					"Rejecting incoming propagation resource of {} bytes (limit {})",
 					size, limit
 				),
@@ -4652,7 +4722,7 @@ impl LXMRouter {
 	/// Handle propagation transfer signalling packets
 	pub fn propagation_transfer_signalling_packet(&mut self, data: &[u8], _packet: &Packet) {
 		if let Some(Value::Array(values)) = Self::decode_value(data) {
-			if let Some(Value::Integer(code)) = values.get(0) {
+			if let Some(Value::Integer(code)) = values.first() {
 				if code.as_i64().unwrap_or(0) as u8 == LXMPeer::ERROR_INVALID_STAMP {
 					self.propagation_transfer_state = Self::PR_FAILED;
 				}
@@ -4660,9 +4730,10 @@ impl LXMRouter {
 		}
 	}
 
+	#[allow(dead_code)]
 	fn handle_propagation_transfer_signal(&mut self, message_id: &[u8], data: &[u8]) {
 		if let Some(Value::Array(values)) = Self::decode_value(data) {
-			if let Some(Value::Integer(code)) = values.get(0) {
+			if let Some(Value::Integer(code)) = values.first() {
 				if code.as_i64().unwrap_or(0) as u8 == LXMPeer::ERROR_INVALID_STAMP {
 					log("Message rejected by propagation node", LOG_ERROR, false, false);
 					self.cancel_outbound(message_id, LXMessage::REJECTED);
@@ -4735,7 +4806,7 @@ impl LXMRouter {
 		let active_link = self.active_propagation_link_from_app_links();
 		let app_link_status = self.propagation_app_link_status();
 
-		log(&format!("[PSYNC] request_messages_from_propagation_node: node={} has_link={} app_link_status={} has_path={} state=0x{:02x}",
+		log(format!("[PSYNC] request_messages_from_propagation_node: node={} has_link={} app_link_status={} has_path={} state=0x{:02x}",
 			reticulum_rust::hexrep(&outbound_node, false),
 			active_link.is_some(),
 			app_link_status,
@@ -4750,7 +4821,7 @@ impl LXMRouter {
 			self.propagation_transfer_state,
 			Self::PR_REQUEST_SENT | Self::PR_RECEIVING
 		) {
-			log(&format!("[PSYNC] sync already in flight (state=0x{:02x}), skipping",
+			log(format!("[PSYNC] sync already in flight (state=0x{:02x}), skipping",
 				self.propagation_transfer_state), LOG_NOTICE, false, false);
 			return;
 		}
@@ -4774,14 +4845,14 @@ impl LXMRouter {
 				.map(|id| id == &current_link_id)
 				.unwrap_or(false);
 			if !already_identified {
-				log(&format!("[PSYNC] identify: link_id={}",
+				log(format!("[PSYNC] identify: link_id={}",
 					reticulum_rust::hexrep(&current_link_id, false)), LOG_NOTICE, false, false);
 				match link_arc.identify(&identity) {
 					Ok(_) => {
 						log("[PSYNC] identify sent OK", LOG_NOTICE, false, false);
 						self.outbound_propagation_link_identified_id = Some(current_link_id);
 					}
-					Err(e) => log(&format!("[PSYNC] identify FAILED: {}", e), LOG_ERROR, false, false),
+					Err(e) => log(format!("[PSYNC] identify FAILED: {}", e), LOG_ERROR, false, false),
 				}
 			}
 
@@ -4799,7 +4870,7 @@ impl LXMRouter {
 			rns_app_links::APP_LINK_ESTABLISHING | rns_app_links::APP_LINK_ACTIVE => Self::PR_LINK_ESTABLISHING,
 			_ => Self::PR_LINK_ESTABLISHING,
 		};
-		log(&format!("[PSYNC] waiting for persistent propagation app-link status={}", self.propagation_app_link_status()), LOG_NOTICE, false, false);
+		log(format!("[PSYNC] waiting for persistent propagation app-link status={}", self.propagation_app_link_status()), LOG_NOTICE, false, false);
 	}
 
 	/// Send one request of the message get to the outbound propagation node:
@@ -4860,16 +4931,16 @@ impl LXMRouter {
 	/// The node's answer to the message list request (`message_list_response`).
 	fn message_list_answered(&mut self, response: &[u8]) {
 		{
-			log(&format!("[MLS] message_list_response: response {} bytes, decoded={:?}",
+			log(format!("[MLS] message_list_response: response {} bytes, decoded={:?}",
 				response.len(),
-				match Self::decode_value(&response) {
+				match Self::decode_value(response) {
 					Some(Value::Array(ref v)) => format!("Array({} items)", v.len()),
 					Some(Value::Integer(ref i)) => format!("Integer({})", i),
 					Some(ref v) => format!("Other({:?})", v),
 					None => "None (decode failed)".to_string(),
 				}
 			), LOG_NOTICE, false, false);
-			if let Some(Value::Integer(code)) = Self::decode_value(&response) {
+			if let Some(Value::Integer(code)) = Self::decode_value(response) {
 				let code = code.as_i64().unwrap_or(0) as u8;
 				if code == LXMPeer::ERROR_NO_IDENTITY {
 					self.propagation_transfer_state = Self::PR_NO_IDENTITY_RCVD;
@@ -4881,7 +4952,7 @@ impl LXMRouter {
 				}
 			}
 
-			if let Some(Value::Array(list)) = Self::decode_value(&response) {
+			if let Some(Value::Array(list)) = Self::decode_value(response) {
 				let mut wants = Vec::new();
 				let mut haves = Vec::new();
 				for value in list {
@@ -4899,7 +4970,7 @@ impl LXMRouter {
 				}
 
 				if wants.is_empty() {
-					log(&format!("[MLS] wants=0 haves={}, nothing to request → PR_COMPLETE", haves.len()), LOG_NOTICE, false, false);
+					log(format!("[MLS] wants=0 haves={}, nothing to request → PR_COMPLETE", haves.len()), LOG_NOTICE, false, false);
 					self.propagation_transfer_state = Self::PR_COMPLETE;
 					self.propagation_transfer_progress = 1.0;
 					self.propagation_transfer_last_result = Some(0);
@@ -4910,7 +4981,7 @@ impl LXMRouter {
 					return;
 				}
 
-				log(&format!("[MLS] wants={} haves={}, sending second request", wants.len(), haves.len()), LOG_NOTICE, false, false);
+				log(format!("[MLS] wants={} haves={}, sending second request", wants.len(), haves.len()), LOG_NOTICE, false, false);
 
 				let payload = Value::Array(vec![
 					Value::Array(wants),
@@ -4934,7 +5005,7 @@ impl LXMRouter {
 	/// The node's answer to the message get request (`message_get_response`).
 	fn message_get_answered(&mut self, response: &[u8]) {
 		{
-			if let Some(Value::Integer(code)) = Self::decode_value(&response) {
+			if let Some(Value::Integer(code)) = Self::decode_value(response) {
 				let code = code.as_i64().unwrap_or(0) as u8;
 				if code == LXMPeer::ERROR_NO_IDENTITY {
 					self.propagation_transfer_state = Self::PR_NO_IDENTITY_RCVD;
@@ -4947,23 +5018,23 @@ impl LXMRouter {
 			}
 
 			let mut duplicates = 0usize;
-			log(&format!("[MGR] message_get_response: response {} bytes, decoded={:?}",
+			log(format!("[MGR] message_get_response: response {} bytes, decoded={:?}",
 				response.len(),
-				match Self::decode_value(&response) {
+				match Self::decode_value(response) {
 					Some(Value::Array(ref v)) => format!("Array({} items)", v.len()),
 					Some(Value::Integer(ref i)) => format!("Integer({})", i),
 					Some(ref v) => format!("Other({:?})", v),
 					None => "None (decode failed)".to_string(),
 				}
 			), LOG_NOTICE, false, false);
-			if let Some(Value::Array(messages)) = Self::decode_value(&response) {
-				log(&format!("[MGR] message_get_response: {} messages in response", messages.len()), LOG_NOTICE, false, false);
+			if let Some(Value::Array(messages)) = Self::decode_value(response) {
+				log(format!("[MGR] message_get_response: {} messages in response", messages.len()), LOG_NOTICE, false, false);
 				let mut haves = Vec::new();
 				for value in messages.iter() {
 					if let Value::Binary(lxmf_data) = value {
-						log(&format!("[MGR] message_get_response: calling lxmf_propagation for {} bytes", lxmf_data.len()), LOG_NOTICE, false, false);
+						log(format!("[MGR] message_get_response: calling lxmf_propagation for {} bytes", lxmf_data.len()), LOG_NOTICE, false, false);
 						let result = self.lxmf_propagation(
-							&lxmf_data,
+							lxmf_data,
 							None,
 							Some(Self::DUPLICATE_SIGNAL),
 							false,
@@ -4972,7 +5043,7 @@ impl LXMRouter {
 							None,
 							None,
 						);
-						log(&format!("[MGR] lxmf_propagation returned {}", result), LOG_NOTICE, false, false);
+						log(format!("[MGR] lxmf_propagation returned {}", result), LOG_NOTICE, false, false);
 						if !result {
 							duplicates += 1;
 						}
@@ -5030,7 +5101,7 @@ impl LXMRouter {
 		read_value(&mut std::io::Cursor::new(data)).ok()
 	}
 
-	fn compile_stats(&self) -> Option<Value> {
+	pub fn compile_stats(&self) -> Option<Value> {
 		if !self.propagation_node {
 			return None;
 		}
@@ -5052,47 +5123,53 @@ impl LXMRouter {
 				peer_map.push((Value::String("str".into()), Value::Integer((peer.sync_transfer_rate as i64).into())));
 				peer_map.push((Value::String("transfer_limit".into()), peer.propagation_transfer_limit.map(Value::F64).unwrap_or(Value::Nil)));
 				peer_map.push((Value::String("sync_limit".into()), peer.propagation_sync_limit.map(Value::F64).unwrap_or(Value::Nil)));
-				peer_map.push((Value::String("target_stamp_cost".into()), peer.propagation_stamp_cost.map(|v| Value::Integer((v as i64).into())).unwrap_or(Value::Nil)));
-				peer_map.push((Value::String("stamp_cost_flexibility".into()), peer.propagation_stamp_cost_flexibility.map(|v| Value::Integer((v as i64).into())).unwrap_or(Value::Nil)));
-				peer_map.push((Value::String("peering_cost".into()), peer.peering_cost.map(|v| Value::Integer((v as i64).into())).unwrap_or(Value::Nil)));
-				peer_map.push((Value::String("peering_key".into()), peer.peering_key_value().map(|v| Value::Integer((v as i64).into())).unwrap_or(Value::Nil)));
+				peer_map.push((Value::String("target_stamp_cost".into()), peer.propagation_stamp_cost.map(Value::F64).unwrap_or(Value::Nil)));
+				peer_map.push((Value::String("stamp_cost_flexibility".into()), peer.propagation_stamp_cost_flexibility.map(Value::F64).unwrap_or(Value::Nil)));
+				peer_map.push((Value::String("peering_cost".into()), peer.peering_cost.map(Value::F64).unwrap_or(Value::Nil)));
+				peer_map.push((Value::String("peering_key".into()), peer.peering_key_value().map(Value::F64).unwrap_or(Value::Nil)));
+				peer_map.push((Value::String("impl".into()), peer.peer_impl_name().map(Value::from).unwrap_or(Value::Nil)));
+				peer_map.push((Value::String("version".into()), peer.peer_version().map(Value::from).unwrap_or(Value::Nil)));
 				peer_map.push((Value::String("network_distance".into()), Value::Integer((Transport::hops_to(peer_id) as i64).into())));
 				peer_map.push((Value::String("rx_bytes".into()), Value::Integer((peer.rx_bytes as i64).into())));
 				peer_map.push((Value::String("tx_bytes".into()), Value::Integer((peer.tx_bytes as i64).into())));
 				peer_map.push((Value::String("acceptance_rate".into()), Value::F64(peer.acceptance_rate())));
-				let mut messages_map = Vec::new();
-				messages_map.push((Value::String("offered".into()), Value::Integer((peer.offered as i64).into())));
-				messages_map.push((Value::String("outgoing".into()), Value::Integer((peer.outgoing as i64).into())));
-				messages_map.push((Value::String("incoming".into()), Value::Integer((peer.incoming as i64).into())));
-				messages_map.push((Value::String("unhandled".into()), Value::Integer((peer.unhandled_message_count(self) as i64).into())));
+				let messages_map = vec![
+					(Value::String("offered".into()), Value::Integer((peer.offered as i64).into())),
+					(Value::String("outgoing".into()), Value::Integer((peer.outgoing as i64).into())),
+					(Value::String("incoming".into()), Value::Integer((peer.incoming as i64).into())),
+					(Value::String("unhandled".into()), Value::Integer((peer.unhandled_message_count(self) as i64).into())),
+				];
 				peer_map.push((Value::String("messages".into()), Value::Map(messages_map)));
 				peer_stats.push((Value::Binary(peer_id.clone()), Value::Map(peer_map)));
 			}
 		}
 
 		let uptime = self.propagation_node_start_time.map(|t| now() - t).unwrap_or(0.0);
-		let mut node_map = Vec::new();
-		node_map.push((Value::String("identity_hash".into()), Value::Binary(self.identity.hash.clone().expect("Router identity hash missing"))));
-		node_map.push((Value::String("destination_hash".into()), Value::Binary(self.propagation_destination.hash.clone())));
-		node_map.push((Value::String("uptime".into()), Value::F64(uptime)));
-		node_map.push((Value::String("delivery_limit".into()), Value::F64(self.delivery_per_transfer_limit)));
-		node_map.push((Value::String("propagation_limit".into()), Value::F64(self.propagation_per_transfer_limit)));
-		node_map.push((Value::String("sync_limit".into()), Value::F64(self.propagation_per_sync_limit)));
-		node_map.push((Value::String("target_stamp_cost".into()), Value::Integer((self.propagation_stamp_cost as i64).into())));
-		node_map.push((Value::String("stamp_cost_flexibility".into()), Value::Integer((self.propagation_stamp_cost_flexibility as i64).into())));
-		node_map.push((Value::String("peering_cost".into()), Value::Integer((self.peering_cost as i64).into())));
-		node_map.push((Value::String("max_peering_cost".into()), Value::Integer((self.max_peering_cost as i64).into())));
-		node_map.push((Value::String("autopeer_maxdepth".into()), Value::Integer((self.autopeer_maxdepth as i64).into())));
-		node_map.push((Value::String("from_static_only".into()), Value::Boolean(self.from_static_only)));
 		let message_bytes: u64 = self.propagation_entries.values().map(|e| e.size as u64).sum();
-		let mut store_map = Vec::new();
-		store_map.push((Value::String("count".into()), Value::Integer((self.propagation_entries.len() as i64).into())));
-		store_map.push((Value::String("bytes".into()), Value::Integer((message_bytes as i64).into())));
-		store_map.push((Value::String("limit".into()), self.message_storage_limit.map(|v| Value::Integer((v as i64).into())).unwrap_or(Value::Nil)));
-		node_map.push((Value::String("messagestore".into()), Value::Map(store_map)));
-		let mut client_map = Vec::new();
-		client_map.push((Value::String("client_propagation_messages_received".into()), Value::Integer((self.client_propagation_messages_received as i64).into())));
-		client_map.push((Value::String("client_propagation_messages_served".into()), Value::Integer((self.client_propagation_messages_served as i64).into())));
+		let store_map = vec![
+			(Value::String("count".into()), Value::Integer((self.propagation_entries.len() as i64).into())),
+			(Value::String("bytes".into()), Value::Integer((message_bytes as i64).into())),
+			(Value::String("limit".into()), self.message_storage_limit.map(|v| Value::Integer((v as i64).into())).unwrap_or(Value::Nil)),
+		];
+		let client_map = vec![
+			(Value::String("client_propagation_messages_received".into()), Value::Integer((self.client_propagation_messages_received as i64).into())),
+			(Value::String("client_propagation_messages_served".into()), Value::Integer((self.client_propagation_messages_served as i64).into())),
+		];
+		let mut node_map = vec![
+			(Value::String("identity_hash".into()), Value::Binary(self.identity.hash.clone().expect("Router identity hash missing"))),
+			(Value::String("destination_hash".into()), Value::Binary(self.propagation_destination.hash.clone())),
+			(Value::String("uptime".into()), Value::F64(uptime)),
+			(Value::String("delivery_limit".into()), Value::F64(self.delivery_per_transfer_limit)),
+			(Value::String("propagation_limit".into()), Value::F64(self.propagation_per_transfer_limit)),
+			(Value::String("sync_limit".into()), Value::F64(self.propagation_per_sync_limit)),
+			(Value::String("target_stamp_cost".into()), Value::F64(self.propagation_stamp_cost)),
+			(Value::String("stamp_cost_flexibility".into()), Value::F64(self.propagation_stamp_cost_flexibility)),
+			(Value::String("peering_cost".into()), Value::F64(self.peering_cost)),
+			(Value::String("max_peering_cost".into()), Value::F64(self.max_peering_cost)),
+			(Value::String("autopeer_maxdepth".into()), Value::Integer((self.autopeer_maxdepth as i64).into())),
+			(Value::String("from_static_only".into()), Value::Boolean(self.from_static_only)),
+			(Value::String("messagestore".into()), Value::Map(store_map)),
+		];
 		node_map.push((Value::String("clients".into()), Value::Map(client_map)));
 		node_map.push((Value::String("unpeered_propagation_incoming".into()), Value::Integer((self.unpeered_propagation_incoming as i64).into())));
 		node_map.push((Value::String("unpeered_propagation_rx_bytes".into()), Value::Integer((self.unpeered_propagation_rx_bytes as i64).into())));
@@ -5113,29 +5190,28 @@ impl LXMRouter {
 		allow_duplicate: bool,
 		is_paper_message: bool,
 		from_peer: Option<Vec<u8>>,
-		stamp_value: Option<u32>,
+		stamp_value: Option<f64>,
 		stamp_data: Option<Vec<u8>>,
 	) -> bool {
-		log(&format!("[PROP] lxmf_propagation: data_len={} delivery_destinations_count={}", lxmf_data.len(), self.delivery_destinations.len()), LOG_NOTICE, false, false);
+		log(format!("[PROP] lxmf_propagation: data_len={} delivery_destinations_count={}", lxmf_data.len(), self.delivery_destinations.len()), LOG_NOTICE, false, false);
 		if lxmf_data.len() < LXMessage::LXMF_OVERHEAD {
-			log(&format!("[PROP] too short (< LXMF_OVERHEAD {}), returning false", LXMessage::LXMF_OVERHEAD), LOG_NOTICE, false, false);
+			log(format!("[PROP] too short (< LXMF_OVERHEAD {}), returning false", LXMessage::LXMF_OVERHEAD), LOG_NOTICE, false, false);
 			return false;
 		}
 
 		let transient_id = reticulum_rust::identity::full_hash(lxmf_data);
-		if !allow_duplicate {
-			if self.propagation_entries.contains_key(&transient_id)
-				|| self.locally_processed_transient_ids.contains_key(&transient_id)
-			{
-				log("[PROP] duplicate transient_id, skipping", LOG_NOTICE, false, false);
-				let _ = signal_duplicate;
-				return false;
-			}
+		if !allow_duplicate
+			&& (self.propagation_entries.contains_key(&transient_id)
+				|| self.locally_processed_transient_ids.contains_key(&transient_id))
+		{
+			log("[PROP] duplicate transient_id, skipping", LOG_NOTICE, false, false);
+			let _ = signal_duplicate;
+			return false;
 		}
 
 		let received = now();
 		let destination_hash = lxmf_data[..LXMessage::DESTINATION_LENGTH].to_vec();
-		log(&format!("[PROP] dest_hash={} delivery_destinations keys: {}",
+		log(format!("[PROP] dest_hash={} delivery_destinations keys: {}",
 			hexrep(&destination_hash, false),
 			self.delivery_destinations.keys().map(|k| hexrep(k, false)).collect::<Vec<_>>().join(", ")
 		), LOG_NOTICE, false, false);
@@ -5143,14 +5219,14 @@ impl LXMRouter {
 
 		let (decrypted, ratchet_id, destination_type, had_local_destination) = if let Some(delivery_destination) = self.delivery_destinations.get_mut(&destination_hash) {
 			let encrypted = &lxmf_data[LXMessage::DESTINATION_LENGTH..];
-			log(&format!("[PROP] LXMF raw hex ({} bytes): {}", lxmf_data.len(), hexrep(lxmf_data, false)), LOG_NOTICE, false, false);
-			log(&format!("[PROP] encrypted ({} bytes): ephemeral={} token_data_len={}",
+			log(format!("[PROP] LXMF raw hex ({} bytes): {}", lxmf_data.len(), hexrep(lxmf_data, false)), LOG_NOTICE, false, false);
+			log(format!("[PROP] encrypted ({} bytes): ephemeral={} token_data_len={}",
 				encrypted.len(),
 				if encrypted.len() >= 32 { hexrep(&encrypted[..32], false) } else { "TOO_SHORT".to_string() },
 				if encrypted.len() > 32 { encrypted.len() - 32 } else { 0 },
 			), LOG_NOTICE, false, false);
 			let result = delivery_destination.decrypt(encrypted);
-			log(&format!("[PROP] decrypt result: {}", match &result {
+			log(format!("[PROP] decrypt result: {}", match &result {
 				Ok(_) => "Ok".to_string(),
 				Err(e) => format!("Err({})", e),
 			}), LOG_NOTICE, false, false);
@@ -5166,7 +5242,7 @@ impl LXMRouter {
 		};
 
 		if let Some(decrypted) = decrypted {
-			log(&format!("[PROP] decrypted {} bytes, calling lxmf_delivery", decrypted.len()), LOG_NOTICE, false, false);
+			log(format!("[PROP] decrypted {} bytes, calling lxmf_delivery", decrypted.len()), LOG_NOTICE, false, false);
 			let mut delivery_data = destination_hash.clone();
 			delivery_data.extend_from_slice(&decrypted);
 			self.lxmf_delivery(
@@ -5214,7 +5290,7 @@ impl LXMRouter {
 							size: stamped_data.len(),
 							handled_peers: Vec::new(),
 							unhandled_peers: Vec::new(),
-							stamp_value: stamp_value.unwrap_or(0),
+							stamp_value: stamp_value.unwrap_or(0.0),
 						},
 					);
 					self.enqueue_peer_distribution(transient_id, from_peer);
@@ -5302,7 +5378,7 @@ impl LXMRouter {
 		);
 		if result {
 			log(
-				&format!("LXM with transient ID {} was ingested", prettyhexrep(&transient_id)),
+				format!("LXM with transient ID {} was ingested", prettyhexrep(&transient_id)),
 				LOG_DEBUG,
 				false,
 				false,
@@ -5379,18 +5455,25 @@ impl LXMRouter {
 									let timebase = config[1].as_i64().unwrap_or(0) as f64;
 									let transfer_limit = config[3].as_f64().unwrap_or(0.0);
 									let sync_limit = config[4].as_f64().unwrap_or(0.0);
-									let (stamp_cost, stamp_flex, peering_cost) = match &config[5] {
-										Value::Array(costs) if costs.len() >= 3 => (
-											cost_from_value(&costs[0]).unwrap_or(0) as u32,
-											flexibility_from_value(&costs[1]).unwrap_or(0) as u32,
-											cost_from_value(&costs[2]).unwrap_or(0) as u32,
+									let costs_arr = match config.get(7) {
+										Some(Value::Array(frac)) if frac.len() >= 3 => Some(frac),
+										_ => match &config[5] {
+											Value::Array(costs) if costs.len() >= 3 => Some(costs),
+											_ => None,
+										},
+									};
+									let (stamp_cost, stamp_flex, peering_cost) = match costs_arr {
+										Some(costs) => (
+											crate::lxmf::float_from_value(&costs[0]).unwrap_or(0.0).max(0.0),
+											crate::lxmf::float_from_value(&costs[1]).unwrap_or(0.0).max(0.0),
+											crate::lxmf::float_from_value(&costs[2]).unwrap_or(0.0).max(0.0),
 										),
-										_ => (0, 0, 0),
+										None => (0.0, 0.0, 0.0),
 									};
 									let mut metadata = Vec::new();
 									let _ = write_value(&mut metadata, &config[6]);
 									log(
-										&format!("Auto-peering with {} discovered via incoming sync", prettyhexrep(&remote_hash)),
+										format!("Auto-peering with {} discovered via incoming sync", prettyhexrep(&remote_hash)),
 										LOG_DEBUG,
 										false,
 										false,
@@ -5430,9 +5513,9 @@ impl LXMRouter {
 			return;
 		}
 
-		let min_accepted_cost = self
-			.propagation_stamp_cost
-			.saturating_sub(self.propagation_stamp_cost_flexibility);
+		let min_accepted_cost = (self.propagation_stamp_cost
+			- self.propagation_stamp_cost_flexibility)
+			.max(0.0);
 		let validated = lx_stamper::validate_pn_stamps(&messages, min_accepted_cost);
 
 		for validated_entry in validated.iter() {
@@ -5475,7 +5558,7 @@ impl LXMRouter {
 				let throttle_until = now() + Self::PN_STAMP_THROTTLE;
 				self.throttled_peers.insert(hash.clone(), throttle_until);
 				log(
-					&format!(
+					format!(
 						"Propagation transfer contained {} invalid stamp(s), throttling peer",
 						invalid_count
 					),
@@ -5606,7 +5689,7 @@ impl LXMRouter {
 			_ => return Self::encode_value(Value::Integer((LXMPeer::ERROR_INVALID_DATA as i64).into())),
 		};
 
-		let wants = request_value.get(0).cloned().unwrap_or(Value::Nil);
+		let wants = request_value.first().cloned().unwrap_or(Value::Nil);
 		let haves = request_value.get(1).cloned().unwrap_or(Value::Nil);
 		let client_limit = request_value.get(2).and_then(|v| v.as_f64()).map(|v| v * 1000.0);
 
@@ -5767,7 +5850,6 @@ impl LXMRouter {
 
 #[cfg(test)]
 mod tests {
-	use std::collections::HashSet;
 	use std::sync::{Arc, Mutex};
 
 	/// REGRESSION GUARD: `Arc::ptr_eq` dedup logic prevents the same link from
@@ -6158,7 +6240,7 @@ mod display_name_router_tests {
 	fn router(label: &str, message_name: Option<&str>) -> (Arc<Mutex<LXMRouter>>, Destination) {
 		let router = LXMRouter::new(
 			Some(Identity::new(true)), temp_storage(label), None, None, None, None, None,
-			false, false, Vec::new(), None, false, 0, 0, 0, 0, 0, None,
+			false, false, Vec::new(), None, false, 0, 0.0, 0.0, 0.0, 0.0, None,
 		)
 		.expect("router");
 		let destination = router
@@ -6184,19 +6266,27 @@ mod display_name_router_tests {
 		let mut r = router.lock().unwrap();
 		let hash = destination.hash.clone();
 		assert_eq!(r.message_display_name.as_deref(), Some("Private Name"), "register sets the initial message name");
-		assert_eq!(r.get_announce_app_data(&hash), Some(app_data(vec![Value::Nil, Value::Nil])), "nil by default");
+		assert_eq!(r.get_announce_app_data(&hash), Some(app_data(vec![Value::Nil, Value::Nil, Value::Array(vec![Value::Integer(crate::lxmf::SF_COMPRESSION.into())]), Value::Nil])), "nil by default");
 
 		assert_eq!(r.set_announce_display_name(Some("  Alice\u{202e} ")).as_deref(), Some("Alice"));
-		let named = app_data(vec![Value::Binary(b"Alice".to_vec()), Value::Nil]);
+		let named = app_data(vec![Value::Binary(b"Alice".to_vec()), Value::Nil, Value::Array(vec![Value::Integer(crate::lxmf::SF_COMPRESSION.into())]), Value::Nil]);
 		assert_eq!(r.get_announce_app_data(&hash), Some(named.clone()));
 		assert_eq!(r.delivery_destinations[&hash].default_app_data, Some(named), "app_data refreshed at once");
 
 		assert_eq!(r.set_announce_display_name(Some("anonymous PEER")), None);
-		assert_eq!(r.delivery_destinations[&hash].default_app_data, Some(app_data(vec![Value::Nil, Value::Nil])));
+		assert_eq!(r.delivery_destinations[&hash].default_app_data, Some(app_data(vec![Value::Nil, Value::Nil, Value::Array(vec![Value::Integer(crate::lxmf::SF_COMPRESSION.into())]), Value::Nil])));
 
-		r.set_inbound_stamp_cost(&hash, Some(8));
+		r.set_inbound_stamp_cost(&hash, Some(8.0));
 		r.set_announce_display_name(Some("Bob"));
-		assert_eq!(r.get_announce_app_data(&hash), Some(app_data(vec![Value::Binary(b"Bob".to_vec()), Value::Integer(8.into())])));
+		assert_eq!(
+			r.get_announce_app_data(&hash),
+			Some(app_data(vec![
+				Value::Binary(b"Bob".to_vec()),
+				Value::Integer(8.into()),
+				Value::Array(vec![Value::Integer(crate::lxmf::SF_COMPRESSION.into())]),
+				Value::F64(8.0),
+			]))
+		);
 		assert_eq!(r.message_display_name.as_deref(), Some("Private Name"), "the two names are independent");
 	}
 
@@ -6216,10 +6306,10 @@ mod display_name_router_tests {
 		Transport::publish_destination(hash.clone(), Some(Duration::from_secs(1800)), r.get_announce_app_data(&hash));
 		r.set_announce_display_name(Some("Bob"));
 		let entry = published(&hash).expect("still published");
-		assert_eq!(entry.app_data, Some(app_data(vec![Value::Binary(b"Bob".to_vec()), Value::Nil])));
+		assert_eq!(entry.app_data, Some(app_data(vec![Value::Binary(b"Bob".to_vec()), Value::Nil, Value::Array(vec![Value::Integer(crate::lxmf::SF_COMPRESSION.into())]), Value::Nil])));
 		assert_eq!(entry.refresh_interval, Some(1800.0), "the refresh interval is kept");
 		r.set_announce_display_name(None);
-		assert_eq!(published(&hash).unwrap().app_data, Some(app_data(vec![Value::Nil, Value::Nil])));
+		assert_eq!(published(&hash).unwrap().app_data, Some(app_data(vec![Value::Nil, Value::Nil, Value::Array(vec![Value::Integer(crate::lxmf::SF_COMPRESSION.into())]), Value::Nil])));
 		Transport::unpublish_destination(&hash);
 		r.set_announce_display_name(Some("Carol"));
 		assert!(published(&hash).is_none(), "a name change after an unpublish does not republish");
@@ -6241,11 +6331,11 @@ mod display_name_router_tests {
 			"registered with the router's app_data");
 		r.set_announce_display_name(Some("Alice"));
 		assert_eq!(Transport::registered_default_app_data(&hash),
-			Some(Some(app_data(vec![Value::Binary(b"Alice".to_vec()), Value::Nil]))));
+			Some(Some(app_data(vec![Value::Binary(b"Alice".to_vec()), Value::Nil, Value::Array(vec![Value::Integer(crate::lxmf::SF_COMPRESSION.into())]), Value::Nil]))));
 		assert!(!Transport::is_published(&hash), "a name change does not publish");
 		r.set_announce_display_name(None);
 		assert_eq!(Transport::registered_default_app_data(&hash),
-			Some(Some(app_data(vec![Value::Nil, Value::Nil]))));
+			Some(Some(app_data(vec![Value::Nil, Value::Nil, Value::Array(vec![Value::Integer(crate::lxmf::SF_COMPRESSION.into())]), Value::Nil]))));
 		Transport::deregister_destination(&hash);
 	}
 
@@ -6257,7 +6347,7 @@ mod display_name_router_tests {
 		let (router, destination) = router("bindings", None);
 		let hash = destination.hash.clone();
 		router.lock().unwrap().set_announce_display_name(Some("Alice"));
-		let named = Some(app_data(vec![Value::Binary(b"Alice".to_vec()), Value::Nil]));
+		let named = Some(app_data(vec![Value::Binary(b"Alice".to_vec()), Value::Nil, Value::Array(vec![Value::Integer(crate::lxmf::SF_COMPRESSION.into())]), Value::Nil]));
 		let published = |hash: &[u8]| {
 			Transport::published_destinations().into_iter().find(|(h, _)| h.as_slice() == hash).map(|(_, p)| p)
 		};
@@ -6502,7 +6592,7 @@ mod ratchet_mirror_router_tests {
 	fn router(storage: &str) -> Arc<Mutex<LXMRouter>> {
 		LXMRouter::new(
 			Some(Identity::new(true)), storage.to_string(), None, None, None, None, None,
-			false, false, Vec::new(), None, false, 0, 0, 0, 0, 0, None,
+			false, false, Vec::new(), None, false, 0, 0.0, 0.0, 0.0, 0.0, None,
 		)
 		.expect("router")
 	}
@@ -6627,6 +6717,9 @@ mod ratchet_mirror_router_tests {
 		let advertised = load(&primary);
 		assert_eq!(advertised.len(), 1, "the path response rotated Transport's copy");
 
+		// Step past RNS 1.6.2's 1-second local announce timebase deduplication window
+		// so the router's publish executes immediately instead of being deferred 2.5s.
+		std::thread::sleep(std::time::Duration::from_millis(1100));
 		// The router's own announce (a publish): no second rotation.
 		assert!(r.announce(&hash, None));
 		assert_eq!(r.delivery_destinations[&hash].ratchets.as_ref(), Some(&advertised), "the router adopted Transport's rotation");
@@ -6662,7 +6755,7 @@ mod send_assertion_router_tests {
 	fn in_flight(label: &str, content_len: usize, sent_secs_ago: f64) -> (Arc<Mutex<LXMRouter>>, Arc<Mutex<LXMessage>>) {
 		let router = LXMRouter::new(
 			Some(Identity::new(true)), temp_storage(label), None, None, None, None, None,
-			false, false, Vec::new(), None, false, 0, 0, 0, 0, 0, None,
+			false, false, Vec::new(), None, false, 0, 0.0, 0.0, 0.0, 0.0, None,
 		)
 		.expect("router");
 		let source = router
@@ -7030,7 +7123,7 @@ mod delivered_ids_tests {
 	fn router(storage: &str) -> Arc<Mutex<LXMRouter>> {
 		LXMRouter::new(
 			Some(Identity::new(true)), storage.to_string(), None, None, None, None, None,
-			false, false, Vec::new(), None, false, 0, 0, 0, 0, 0, None,
+			false, false, Vec::new(), None, false, 0, 0.0, 0.0, 0.0, 0.0, None,
 		)
 		.expect("router")
 	}
@@ -7150,7 +7243,7 @@ mod propagation_carrier_tests {
 	fn router(storage: &str) -> Arc<Mutex<LXMRouter>> {
 		LXMRouter::new(
 			Some(Identity::new(true)), storage.to_string(), None, None, None, None, None,
-			false, false, Vec::new(), None, false, 0, 0, 0, 0, 0, None,
+			false, false, Vec::new(), None, false, 0, 0.0, 0.0, 0.0, 0.0, None,
 		)
 		.expect("router")
 	}
@@ -7177,10 +7270,10 @@ mod propagation_carrier_tests {
 		}
 
 		fn carrier(self: &Arc<Self>, for_node: &[u8]) -> PropagationCarrier {
-			self.carrier_at(for_node, 0)
+			self.carrier_at(for_node, 0.0)
 		}
 
-		fn carrier_at(self: &Arc<Self>, for_node: &[u8], stamp_cost: u32) -> PropagationCarrier {
+		fn carrier_at(self: &Arc<Self>, for_node: &[u8], stamp_cost: f64) -> PropagationCarrier {
 			let (uploads, gets) = (self.clone(), self.clone());
 			PropagationCarrier {
 				node: for_node.to_vec(),
@@ -7350,11 +7443,11 @@ mod propagation_carrier_tests {
 		let router = router(&tmp.path("storage"));
 		let node_hash = vec![0xAD; 16];
 		let mut r = router.lock().unwrap();
-		r.set_propagation_carrier(Some(FakeNode::ending(vec![], vec![]).carrier_at(&node_hash, 8)));
+		r.set_propagation_carrier(Some(FakeNode::ending(vec![], vec![]).carrier_at(&node_hash, 8.0)));
 		r.set_outbound_propagation_node(node_hash.clone()).expect("node");
 		r.open_persistent_propagation_link();
 		assert_eq!(AppLinks::status(&node_hash), rns_app_links::APP_LINK_NONE, "no link to lxmf.propagation");
-		assert_eq!(r.get_outbound_propagation_cost(), Some(8), "the carrier's cost");
+		assert_eq!(r.get_outbound_propagation_cost(), Some(8.0), "the carrier's cost");
 		r.set_propagation_carrier(None);
 		assert_eq!(r.get_outbound_propagation_cost(), None, "no carrier: the announce's, as before, and none is known");
 	}
@@ -7374,7 +7467,7 @@ mod propagation_carrier_tests {
 		Identity::remember_destination(&node_hash, &node.get_public_key().unwrap(), Some(app_data)).unwrap();
 		let mut r = router.lock().unwrap();
 		r.outbound_propagation_node = Some(node_hash);
-		assert_eq!(r.get_outbound_propagation_cost(), Some(23));
+		assert_eq!(r.get_outbound_propagation_cost(), Some(22.5));
 	}
 
 	/// The router stamps a carried upload at the carrier's cost: the message
@@ -7387,7 +7480,7 @@ mod propagation_carrier_tests {
 		let node_hash = vec![0xB0; 16];
 		{
 			let mut r = router.lock().unwrap();
-			r.set_propagation_carrier(Some(node.carrier_at(&node_hash, 6)));
+			r.set_propagation_carrier(Some(node.carrier_at(&node_hash, 6.0)));
 			r.set_outbound_propagation_node(node_hash.clone()).expect("node");
 		}
 		let (message, _) = propagated_to(&Identity::new(true));
@@ -7404,8 +7497,8 @@ mod propagation_carrier_tests {
 			},
 			other => panic!("{other:?}"),
 		};
-		let worth = crate::lx_stamper::validate_pn_stamp(&stamped, 6).map(|(_, _, value, _)| value);
-		assert!(worth.is_some_and(|w| w >= 6), "stamped at the carrier's 6: {worth:?}");
+		let worth = crate::lx_stamper::validate_pn_stamp(&stamped, 6.0).map(|(_, _, value, _)| value);
+		assert!(worth.is_some_and(|w| w >= 6.0), "stamped at the carrier's 6: {worth:?}");
 	}
 
 	/// A carrier reaches one node: with another outbound propagation node

@@ -62,7 +62,7 @@ fn refusals_are_logged_once() {
 	let storage = std::env::temp_dir().join(format!("lxmf-repeated-keys-log-{}", std::process::id()));
 	let router = LXMRouter::new(
 		Some(Identity::new(true)), storage.to_string_lossy().into_owned(), None, None, None, None, None,
-		false, false, Vec::new(), None, false, 0, 0, 0, 0, 0, None,
+		false, false, Vec::new(), None, false, 0, 0.0, 0.0, 0.0, 0.0, None,
 	)
 	.expect("router");
 	let delivered = Arc::new(Mutex::new(0usize));

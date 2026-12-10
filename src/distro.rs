@@ -397,7 +397,7 @@ pub fn announce_payload(distro: &Identity, announce_name: Option<&[u8]>) -> Resu
         .ok_or("announce did not produce a packet")?;
     let announce_data = packet.data.clone();
 
-    let has_ratchet = destination.ratchets.as_ref().map_or(false, |r| !r.is_empty());
+    let has_ratchet = destination.ratchets.as_ref().is_some_and(|r| !r.is_empty());
     let mut value = Vec::with_capacity(1 + announce_data.len());
     value.push(if has_ratchet { 0x01 } else { 0x00 });
     value.extend_from_slice(&announce_data);
@@ -815,10 +815,11 @@ pub fn unwrap_blob(distro: &mut Identity, blob: &[u8]) -> Result<Option<DistroMe
     // _handleDistroBlob makes the same check and drops the copy. A marker
     // from any other source is left to the clients' "not our distro" check,
     // receive rule 1.
-    if sent_by.is_some() && source_hash[..] == expected[..] {
-        if !lxmf_signature_valid(distro, &expected, &source_hash, payload, &arr, signature) {
-            return Err("§17.11 sent-copy claims the distro as source but fails the distro signature — dropped".into());
-        }
+    if sent_by.is_some()
+        && source_hash[..] == expected[..]
+        && !lxmf_signature_valid(distro, &expected, &source_hash, payload, &arr, signature)
+    {
+        return Err("§17.11 sent-copy claims the distro as source but fails the distro signature — dropped".into());
     }
 
     // DISPLAY_NAMES.md §5.2: every message reports its signature, so the
@@ -1584,7 +1585,13 @@ mod tests {
             Value::Nil,
             Value::Array(vec![Value::Integer(crate::lxmf::SF_RFED_DISTRO.into())]),
         ]));
-        assert!(value.ends_with(&app_data), "the announce data ends with the app_data");
+        let payload_app_data = &value[149..];
+        assert!(payload_app_data.starts_with(&app_data), "the announce data carries the app_data");
+        if payload_app_data.len() > app_data.len() {
+            let ext = &payload_app_data[app_data.len()..];
+            assert_eq!(ext.len(), reticulum_rust::identity::EXTPAYLOADLENGTH, "RNS 1.6.2 EXTPAYLOAD suffix");
+            assert_eq!(ext[0], reticulum_rust::identity::EXTPAYLOADMARKER, "RNS 1.6.2 EXTPAYLOAD marker 0xC1");
+        }
     }
 
     /// RFed SPEC §17.9: a transfer is FIELD_CUSTOM_TYPE == DISTRO_TRANSFER_TYPE
@@ -2728,7 +2735,7 @@ mod sync_proof_tests {
             let claims = decode_sync_extension(&items[2], messages.len());
             let Value::Binary(lxmf_data) = &messages[0] else { panic!("bin") };
             let (transient_id, lxm_data, _, _) =
-                crate::lx_stamper::validate_pn_stamp(lxmf_data, 0).expect("stamp valid at cost 0");
+                crate::lx_stamper::validate_pn_stamp(lxmf_data, 0.0).expect("stamp valid at cost 0");
             let id: [u8; 16] = transient_id[..16].try_into().unwrap();
             let claim = claims.by_id.get(&id).ok_or("no claim")?;
             verify_sync_claim(claim, &transient_id, &lxm_data)

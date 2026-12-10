@@ -39,14 +39,14 @@ pub struct LXMessage {
 	pub snr: Option<f64>,
 	pub q: Option<f64>,
 	pub stamp: Option<Vec<u8>>,
-	pub stamp_cost: Option<u32>,
-	pub stamp_value: Option<u32>,
+	pub stamp_cost: Option<f64>,
+	pub stamp_value: Option<f64>,
 	pub stamp_valid: bool,
 	pub stamp_checked: bool,
 	pub propagation_stamp: Option<Vec<u8>>,
-	pub propagation_stamp_value: Option<u32>,
+	pub propagation_stamp_value: Option<f64>,
 	pub propagation_stamp_valid: bool,
-	pub propagation_target_cost: Option<u32>,
+	pub propagation_target_cost: Option<f64>,
 	/// When the router first found the propagation node's stamp cost missing
 	/// and requested its path. LXMF/LXMRouter.py waits PATH_REQUEST_WAIT for
 	/// the announce, then fails the message; here the wait is a deferral
@@ -207,14 +207,14 @@ impl LXMessage {
 	pub const TICKET_GRACE: u64 = 5 * 24 * 60 * 60;
 	pub const TICKET_RENEW: u64 = 14 * 24 * 60 * 60;
 	pub const TICKET_INTERVAL: u64 = 24 * 60 * 60;
-	pub const COST_TICKET: u32 = 0x100;
+	pub const COST_TICKET: f64 = 256.0;
 
 	pub const TIMESTAMP_SIZE: usize = 8;
 	pub const STRUCT_OVERHEAD: usize = 8;
 	pub const LXMF_OVERHEAD: usize =
 		2 * Self::DESTINATION_LENGTH + Self::SIGNATURE_LENGTH + Self::TIMESTAMP_SIZE + Self::STRUCT_OVERHEAD;
 
-	pub const ENCRYPTED_PACKET_MDU: usize = packet::ENCRYPTED_MDU + Self::TIMESTAMP_SIZE;
+	pub const ENCRYPTED_PACKET_MDU: usize = packet::ENCRYPTED_MDU;
 	pub const ENCRYPTED_PACKET_MAX_CONTENT: usize =
 		Self::ENCRYPTED_PACKET_MDU - Self::LXMF_OVERHEAD + Self::DESTINATION_LENGTH;
 
@@ -244,7 +244,7 @@ impl LXMessage {
 		desired_method: Option<u8>,
 		destination_hash: Option<Vec<u8>>,
 		source_hash: Option<Vec<u8>>,
-		stamp_cost: Option<u32>,
+		stamp_cost: Option<f64>,
 		include_ticket: bool,
 	) -> Result<Self, String> {
 		let (dest, dest_hash) = match destination {
@@ -485,11 +485,9 @@ impl LXMessage {
 
 		if let Value::Map(entries) = &mut self.fields {
 			let key = Value::from(FIELD_FILE_ATTACHMENTS as i64);
-			if let Some((_, existing)) = entries.iter_mut().find(|(k, _)| *k == key) {
-				if let Value::Array(list) = existing {
-					list.push(entry);
-					return;
-				}
+			if let Some((_, Value::Array(list))) = entries.iter_mut().find(|(k, _)| *k == key) {
+				list.push(entry);
+				return;
 			}
 			entries.push((key, Value::Array(vec![entry])));
 		}
@@ -587,7 +585,7 @@ impl LXMessage {
 		self.failed_callback.clone()
 	}
 
-	pub fn validate_stamp(&mut self, target_cost: u32, tickets: Option<&[Vec<u8>]>) -> bool {
+	pub fn validate_stamp(&mut self, target_cost: f64, tickets: Option<&[Vec<u8>]>) -> bool {
 		if let Some(ticket_list) = tickets {
 			if let Some(message_id) = self.message_id.as_ref() {
 				for ticket in ticket_list {
@@ -619,7 +617,13 @@ impl LXMessage {
 			None => return false,
 		};
 
-		let workblock = lx_stamper::stamp_workblock(message_id, lx_stamper::WORKBLOCK_EXPAND_ROUNDS);
+		// LXMF 1.3.2 transitional validation: check universal non-expanded workblock first (zero-alloc)
+		if lx_stamper::stamp_valid(stamp, target_cost, message_id) {
+			self.stamp_value = Some(lx_stamper::stamp_value(message_id, stamp));
+			return true;
+		}
+		// Fallback to legacy 3000-round expanded workblock
+		let workblock = lx_stamper::stamp_workblock(message_id, lx_stamper::WORKBLOCK_EXPAND_ROUNDS_LEGACY);
 		if lx_stamper::stamp_valid(stamp, target_cost, &workblock) {
 			self.stamp_value = Some(lx_stamper::stamp_value(&workblock, stamp));
 			true
@@ -661,7 +665,7 @@ impl LXMessage {
 		}
 
 		let message_id = self.message_id.clone()?;
-		let cost = self.stamp_cost.unwrap_or(0);
+		let cost = self.stamp_cost.unwrap_or(0.0);
 		let (generated, value) = lx_stamper::generate_stamp(&message_id, cost, lx_stamper::WORKBLOCK_EXPAND_ROUNDS);
 		if let Some(stamp) = generated {
 			self.stamp_value = Some(value);
@@ -673,7 +677,7 @@ impl LXMessage {
 		}
 	}
 
-	pub fn get_propagation_stamp(&mut self, target_cost: u32) -> Result<Option<Vec<u8>>, String> {
+	pub fn get_propagation_stamp(&mut self, target_cost: f64) -> Result<Option<Vec<u8>>, String> {
 		if let Some(stamp) = self.propagation_stamp.as_ref() {
 			return Ok(Some(stamp.clone()));
 		}
@@ -986,7 +990,7 @@ impl LXMessage {
 						if let Some(link) = self.delivery_link.as_ref() {
 							self.ratchet_id = Some(link.link_id());
 						}
-						if let Some(mut receipt) = receipt {
+						if let Some(receipt) = receipt {
 							if let Some(handle) = handle.clone() {
 								let delivery_handle = Arc::clone(&handle);
 								let timeout_handle = Arc::clone(&handle);
@@ -1038,7 +1042,7 @@ impl LXMessage {
 					Self::PACKET => {
 						let mut packet = self.as_packet()?;
 						let receipt = packet.send()?;
-						if let Some(mut receipt) = receipt {
+						if let Some(receipt) = receipt {
 							if let Some(handle) = handle.clone() {
 								let delivery_handle = Arc::clone(&handle);
 								let timeout_handle = Arc::clone(&handle);
@@ -1234,8 +1238,7 @@ impl LXMessage {
 		signed_part.extend_from_slice(&hashed_part);
 		signed_part.extend_from_slice(&message_hash);
 
-		let timestamp = payload_core
-			.get(0)
+		let timestamp = payload_core.first()
 			.and_then(value_to_f64)
 			.unwrap_or(0.0);
 		let title_bytes = payload_core.get(1).and_then(value_to_binary).unwrap_or_default();
@@ -1292,7 +1295,7 @@ impl LXMessage {
 				message.signature_validated = false;
 				message.unverified_reason = Some(Self::SIGNATURE_INVALID);
 				log(
-					&format!("[SIG] Signature INVALID for source={}", hexrep(&source_hash, false)),
+					format!("[SIG] Signature INVALID for source={}", hexrep(&source_hash, false)),
 					LOG_NOTICE,
 					false,
 					false,
@@ -1302,7 +1305,7 @@ impl LXMessage {
 			message.signature_validated = false;
 			message.unverified_reason = Some(Self::SOURCE_UNKNOWN);
 			log(
-				&format!(
+				format!(
 					"[SIG] Source identity unknown for source_hash={}, signature cannot be verified",
 					hexrep(&source_hash, false)
 				),
@@ -1443,7 +1446,11 @@ impl LXMessage {
 
 		// Create with advertise=false; we'll use advertise_shared() on the
 		// Arc so the watchdog & link-registered resource share the same state.
-		let resource = Resource::new_internal(
+		// LXMF 1.3.2 (6e898e6): client propagated uploads set app_flag=true so
+		// `from_static_only` propagation nodes distinguish client uploads from
+		// peer syncs.
+		let app_flag = self.method == Self::PROPAGATED;
+		let resource = Resource::new_internal_with_app_flag(
 			resource_data,
 			link.clone(),
 			None,
@@ -1464,6 +1471,7 @@ impl LXMessage {
 			None,
 			None,
 			false,
+			app_flag,
 			0,
 			None,
 		)?;
@@ -1607,10 +1615,10 @@ impl LXMessage {
 	/// since, which until 2026-10-17 this cut (C3).
 	fn link_packet_timed_out(&mut self, sent_on: Option<&LinkHandle>) {
 		let msg_hash = self.hash.as_ref().map(|h| hexrep(h, false)).unwrap_or_default();
-		log(&format!("link_packet_timed_out msg={} state={}", msg_hash, self.state), LOG_NOTICE, false, false);
+		log(format!("link_packet_timed_out msg={} state={}", msg_hash, self.state), LOG_NOTICE, false, false);
 		if self.state != Self::CANCELLED {
 			if let Some(link) = sent_on {
-				log(&format!("link_packet_timed_out tearing down link={}", hexrep(&link.link_id(), false)), LOG_NOTICE, false, false);
+				log(format!("link_packet_timed_out tearing down link={}", hexrep(&link.link_id(), false)), LOG_NOTICE, false, false);
 				link.teardown();
 			}
 			// NEVER REMOVE EVER — §1,§3: do NOT revert a fire-and-forget SENT message.
@@ -1638,7 +1646,7 @@ impl LXMessage {
 	/// SENT is never reverted: it now means the node proved receipt.
 	fn propagation_packet_timed_out(&mut self) {
 		let msg_hash = self.hash.as_ref().map(|h| hexrep(h, false)).unwrap_or_default();
-		log(&format!("propagation_packet_timed_out msg={} state={}", msg_hash, self.state), LOG_NOTICE, false, false);
+		log(format!("propagation_packet_timed_out msg={} state={}", msg_hash, self.state), LOG_NOTICE, false, false);
 		if self.state != Self::CANCELLED && !Self::is_success_state(self.state) {
 			self.delivery_attempts += 1;
 			self.state = Self::OUTBOUND;
@@ -1769,13 +1777,13 @@ impl LXMessage {
 		}
 		if self.transfer_silence_asserted {
 			log(
-				&format!(
+				format!(
 					"DESIGN_PRINCIPLES §1: {} transfer {} after {:.2}s of silence",
 					self, how, silent_for,
 				),
 				LOG_NOTICE, false, false,
 			);
-		} else if self.transfer_silence_unasserted.map_or(true, |kept| silent_for > kept) {
+		} else if self.transfer_silence_unasserted.is_none_or(|kept| silent_for > kept) {
 			self.transfer_silence_unasserted = Some(silent_for);
 		}
 	}
@@ -1901,7 +1909,7 @@ type LateDeliveryReport = (Arc<dyn Fn(&[u8], u8) + Send + Sync>, Vec<u8>);
 fn report_late_delivery(report: Option<LateDeliveryReport>) {
 	if let Some((state_callback, hash)) = report {
 		log(
-			&format!("Delivery proof for {} arrived after the router concluded it; reporting DELIVERED", hexrep(&hash, false)),
+			format!("Delivery proof for {} arrived after the router concluded it; reporting DELIVERED", hexrep(&hash, false)),
 			LOG_NOTICE,
 			false,
 			false,
@@ -1967,7 +1975,7 @@ pub(crate) fn request_prop_fallback_shared(handle: &Arc<Mutex<LXMessage>>, wake:
 			// reach the app; say so rather than lose it silently.
 			let hash = poisoned.get_ref().hash.clone().unwrap_or_default();
 			log(
-				&format!("Propagation fallback for {} dropped: message lock poisoned", hexrep(&hash, false)),
+				format!("Propagation fallback for {} dropped: message lock poisoned", hexrep(&hash, false)),
 				LOG_ERROR,
 				false,
 				false,

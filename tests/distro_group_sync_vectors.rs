@@ -24,7 +24,7 @@ fn vectors() -> Json {
 }
 
 fn hex(s: &str) -> Vec<u8> {
-	assert!(s.len() % 2 == 0, "odd hex {s}");
+	assert!(s.len().is_multiple_of(2), "odd hex {s}");
 	(0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).expect("hex")).collect()
 }
 
@@ -197,7 +197,7 @@ fn the_invite_parser_trims_exactly_zs_and_tab() {
 	let mut wrong = Vec::new();
 	for c in (0..=0x10FFFFu32).filter_map(char::from_u32).filter(|&c| c != ',') {
 		let listed = invite_members(&format!("{m},{c}{d}{c}{c},{c}"));
-		let names_d = listed.iter().any(|x| *x == d);
+		let names_d = listed.contains(&d);
 		if names_d != space.contains(&c) {
 			wrong.push(format!("U+{:04X}", c as u32));
 		}

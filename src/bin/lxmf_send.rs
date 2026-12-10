@@ -72,7 +72,7 @@ fn main() -> Result<(), String> {
 
     let prop_node_hex = arg_value_flexible(&args, "--prop-node");
     let dest_key_hex = arg_value_flexible(&args, "--dest-key");
-    let prop_stamp_cost: Option<u32> = arg_value(&args, "--prop-stamp-cost")
+    let _prop_stamp_cost: Option<f64> = arg_value(&args, "--prop-stamp-cost")
         .and_then(|s| s.parse().ok());
     let mode_arg = if let Some(mode) = arg_value(&args, "--mode").or_else(|| arg_value(&args, "--method")) {
         mode

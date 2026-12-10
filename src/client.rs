@@ -40,7 +40,7 @@ pub struct ClientConfig {
     pub log_level: i32,
 
     /// Stamp cost for the delivery endpoint (`None` = no stamps).
-    pub stamp_cost: Option<u32>,
+    pub stamp_cost: Option<f64>,
 
     /// Retichat iOS app only (Reticulum-rust PARITY-AUDIT-1.5.2.md A29, a
     /// named departure, off = `None`): a directory that receives the
@@ -187,6 +187,16 @@ impl LxmfClient {
     /// the next announce carries it. Returns the cleaned name (`None` for none).
     pub fn set_announce_display_name(&self, name: Option<&str>) -> Result<Option<String>, String> {
         lxmf::router_set_announce_display_name(self.router_handle, name)
+    }
+
+    /// LXMF 1.3.2: set fractional inbound delivery stamp cost (`f64`, None clears).
+    pub fn set_inbound_stamp_cost(&self, stamp_cost: Option<f64>) -> Result<bool, String> {
+        lxmf::router_set_inbound_stamp_cost(self.router_handle, &self.dest_hash, stamp_cost)
+    }
+
+    /// LXMF 1.3.2: set RNS 1.6.2 destination stamp value (`f64`) on the delivery destination.
+    pub fn set_delivery_stamp_value(&self, stamp_value: f64) -> Result<bool, String> {
+        lxmf::router_set_delivery_stamp_value(self.router_handle, &self.dest_hash, stamp_value)
     }
 
     /// Convenience: the 16-byte identity hash (delegated to ReticulumClient).

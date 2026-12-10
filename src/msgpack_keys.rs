@@ -270,7 +270,7 @@ pub fn refuse_as_python(payload: &Value, what: &str) -> Result<(), String> {
 /// Logs the one line of `refused` and returns its error text.
 fn refuse(refused: &Refusal, what: &str) -> String {
 	let why = format!("{REFUSED_WHOLE} {refused}, as Python LXMF refuses it ({})", refused.source());
-	log(&format!("[LXMF] {what} {why}"), LOG_NOTICE, false, false);
+	log(format!("[LXMF] {what} {why}"), LOG_NOTICE, false, false);
 	why
 }
 

@@ -54,7 +54,7 @@ pub struct LedgerRow {
 pub fn decide(message_name: Option<&str>, row: Option<&LedgerRow>, now: i64) -> NameField {
 	match message_name {
 		Some(name) => {
-			let fresh = row.map_or(false, |row| {
+			let fresh = row.is_some_and(|row| {
 				row.name_digest[..] == display_name::digest(Some(name))[..]
 					&& now - row.confirmed_at <= NAME_REFRESH_SECS
 			});
@@ -209,7 +209,7 @@ impl NameLedger {
 				Ok(row) => decide(message_name, row.as_ref(), now),
 				Err(e) => {
 					log(
-						&format!(
+						format!(
 							"DISPLAY NAME LEDGER lookup failed for {} -> {} ({e}); including the name",
 							hexrep(&message.source_hash, false),
 							hexrep(&message.destination_hash, false)
@@ -246,13 +246,13 @@ impl NameLedger {
 		let (source, recipient, digest) = record;
 		match self.record(source, recipient, digest, now) {
 			Ok(()) => log(
-				&format!("Display name confirmed delivered {} -> {}", hexrep(source, false), hexrep(recipient, false)),
+				format!("Display name confirmed delivered {} -> {}", hexrep(source, false), hexrep(recipient, false)),
 				LOG_NOTICE,
 				false,
 				false,
 			),
 			Err(e) => log(
-				&format!(
+				format!(
 					"DISPLAY NAME LEDGER could not record delivery {} -> {} ({e}); the name will be sent again",
 					hexrep(source, false),
 					hexrep(recipient, false)

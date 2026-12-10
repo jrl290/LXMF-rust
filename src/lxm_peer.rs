@@ -33,9 +33,9 @@ struct LXMPeerState {
 	sync_transfer_rate: Option<f64>,
 	propagation_transfer_limit: Option<f64>,
 	propagation_sync_limit: Option<f64>,
-	propagation_stamp_cost: Option<u32>,
-	propagation_stamp_cost_flexibility: Option<u32>,
-	peering_cost: Option<u32>,
+	propagation_stamp_cost: Option<f64>,
+	propagation_stamp_cost_flexibility: Option<f64>,
+	peering_cost: Option<f64>,
 	sync_strategy: Option<u8>,
 	offered: Option<u64>,
 	outgoing: Option<u64>,
@@ -43,7 +43,7 @@ struct LXMPeerState {
 	rx_bytes: Option<u64>,
 	tx_bytes: Option<u64>,
 	last_sync_attempt: Option<f64>,
-	peering_key: Option<(Vec<u8>, u32)>,
+	peering_key: Option<(Vec<u8>, f64)>,
 	metadata: Option<Vec<u8>>,
 	destination_hash: Vec<u8>,
 	handled_ids: Vec<Vec<u8>>,
@@ -54,8 +54,8 @@ pub struct LXMPeer {
 	pub alive: bool,
 	pub last_heard: f64,
 	pub sync_strategy: u8,
-	pub peering_key: Option<(Vec<u8>, u32)>,
-	pub peering_cost: Option<u32>,
+	pub peering_key: Option<(Vec<u8>, f64)>,
+	pub peering_cost: Option<f64>,
 	pub metadata: Option<Vec<u8>>,
 
 	pub next_sync_attempt: f64,
@@ -67,8 +67,8 @@ pub struct LXMPeer {
 
 	pub propagation_transfer_limit: Option<f64>,
 	pub propagation_sync_limit: Option<f64>,
-	pub propagation_stamp_cost: Option<u32>,
-	pub propagation_stamp_cost_flexibility: Option<u32>,
+	pub propagation_stamp_cost: Option<f64>,
+	pub propagation_stamp_cost_flexibility: Option<f64>,
 	pub currently_transferring_messages: Option<Vec<Vec<u8>>>,
 
 	pub handled_messages_queue: VecDeque<Vec<u8>>,
@@ -268,11 +268,11 @@ impl LXMPeer {
 			return false;
 		}
 		if let Some((_, value)) = &self.peering_key {
-			if *value >= self.peering_cost.unwrap_or(0) {
+			if *value >= self.peering_cost.unwrap_or(0.0) {
 				return true;
 			}
 			log(
-				&format!(
+				format!(
 					"Peering key value mismatch for {}, scheduling regeneration",
 					self
 				),
@@ -285,8 +285,22 @@ impl LXMPeer {
 		false
 	}
 
-	pub fn peering_key_value(&self) -> Option<u32> {
+	pub fn peering_key_value(&self) -> Option<f64> {
 		self.peering_key.as_ref().map(|(_, value)| *value)
+	}
+
+	/// Extract peer implementation name (`PN_META_IMPL_NAME = 0xFE`) from metadata (`15ca16f`).
+	pub fn peer_impl_name(&self) -> Option<String> {
+		self.metadata
+			.as_deref()
+			.and_then(|m| crate::lxmf::pn_metadata_impl_and_version(m).0)
+	}
+
+	/// Extract peer LXMF version (`PN_META_VERSION = 0x00`) from metadata (`15ca16f`).
+	pub fn peer_version(&self) -> Option<String> {
+		self.metadata
+			.as_deref()
+			.and_then(|m| crate::lxmf::pn_metadata_impl_and_version(m).1)
 	}
 
 	pub fn generate_peering_key(&mut self) -> bool {
@@ -314,7 +328,7 @@ impl LXMPeer {
 					Some(identity) => identity,
 					None => {
 						log(
-							&format!("Could not recall identity for {}", prettyhexrep(&self.destination_hash)),
+							format!("Could not recall identity for {}", prettyhexrep(&self.destination_hash)),
 							LOG_ERROR,
 							false,
 							false,
@@ -327,7 +341,7 @@ impl LXMPeer {
 					Some(hash) => hash,
 					None => {
 						log(
-							&format!("Missing identity hash for {}", prettyhexrep(&self.destination_hash)),
+							format!("Missing identity hash for {}", prettyhexrep(&self.destination_hash)),
 							LOG_ERROR,
 							false,
 							false,
@@ -355,7 +369,7 @@ impl LXMPeer {
 					if let Some(key) = key {
 						self.peering_key = Some((key, value));
 						log(
-							&format!("Peering key successfully generated for {}", self),
+							format!("Peering key successfully generated for {}", self),
 							LOG_NOTICE,
 							false,
 							false,
@@ -371,7 +385,7 @@ impl LXMPeer {
 
 	pub fn sync(&mut self) {
 		log(
-			&format!(
+			format!(
 				"Initiating LXMF Propagation Node sync with peer {}",
 				prettyhexrep(&self.destination_hash)
 			),
@@ -410,7 +424,7 @@ impl LXMPeer {
 				String::new()
 			};
 			log(
-				&format!(
+				format!(
 					"Postponing sync with peer {}{}{}",
 					prettyhexrep(&self.destination_hash),
 					postpone_delay,
@@ -425,7 +439,7 @@ impl LXMPeer {
 
 		if !Transport::has_path(&self.destination_hash) {
 			log(
-				&format!(
+				format!(
 					"No path to peer {} exists, requesting...",
 					prettyhexrep(&self.destination_hash)
 				),
@@ -439,7 +453,7 @@ impl LXMPeer {
 
 		if !Transport::has_path(&self.destination_hash) {
 			log(
-				&format!(
+				format!(
 					"Path request was not answered, retrying sync with peer {} later",
 					prettyhexrep(&self.destination_hash)
 				),
@@ -465,7 +479,7 @@ impl LXMPeer {
 
 		if self.destination.is_none() {
 			log(
-				&format!(
+				format!(
 					"Could not request sync to peer {} since its identity could not be recalled",
 					prettyhexrep(&self.destination_hash)
 				),
@@ -480,7 +494,7 @@ impl LXMPeer {
 			if let Ok(router) = router.lock() {
 				if self.unhandled_messages(&router).is_empty() {
 					log(
-						&format!("Sync requested for {}, but no unhandled messages exist", self),
+						format!("Sync requested for {}, but no unhandled messages exist", self),
 						LOG_DEBUG,
 						false,
 						false,
@@ -492,7 +506,7 @@ impl LXMPeer {
 
 		if self.currently_transferring_messages.is_some() {
 			log(
-				&format!(
+				format!(
 					"Sync requested for {}, but current message transfer index was not clear. Aborting.",
 					self
 				),
@@ -505,7 +519,7 @@ impl LXMPeer {
 
 		if self.state == Self::IDLE {
 			log(
-				&format!("Establishing link for sync to peer {}...", prettyhexrep(&self.destination_hash)),
+				format!("Establishing link for sync to peer {}...", prettyhexrep(&self.destination_hash)),
 				LOG_DEBUG,
 				false,
 				false,
@@ -525,14 +539,12 @@ impl LXMPeer {
 			self.alive = true;
 			self.last_heard = now();
 			self.sync_backoff = 0.0;
-			let min_accepted_cost = self
-				.propagation_stamp_cost
-				.unwrap_or(0)
-				.saturating_sub(self.propagation_stamp_cost_flexibility.unwrap_or(0))
-				as i32;
+			let min_accepted_cost = (self.propagation_stamp_cost.unwrap_or(0.0)
+				- self.propagation_stamp_cost_flexibility.unwrap_or(0.0))
+				.max(0.0);
 
 			log(
-				&format!(
+				format!(
 					"Synchronisation link to peer {} established, preparing sync offer...",
 					prettyhexrep(&self.destination_hash)
 				),
@@ -549,7 +561,7 @@ impl LXMPeer {
 				if let Ok(mut router) = router.lock() {
 					for transient_id in self.unhandled_messages(&router) {
 						if let Some(entry) = router.propagation_entries.get(&transient_id) {
-							if router.get_stamp_value(&transient_id).unwrap_or(0) < min_accepted_cost as u32 {
+							if router.get_stamp_value(&transient_id).unwrap_or(0.0) < min_accepted_cost {
 								low_value_ids.push(transient_id.clone());
 							} else {
 								unhandled_entries.push((
@@ -565,7 +577,7 @@ impl LXMPeer {
 
 					for transient_id in purged_ids {
 						log(
-							&format!(
+							format!(
 								"Dropping unhandled message {} for peer {} since it no longer exists",
 								prettyhexrep(&transient_id),
 								prettyhexrep(&self.destination_hash)
@@ -579,7 +591,7 @@ impl LXMPeer {
 
 					for transient_id in low_value_ids {
 						log(
-							&format!(
+							format!(
 								"Dropping unhandled message {} for peer {} since stamp value is lower than peer requirement",
 								prettyhexrep(&transient_id),
 								prettyhexrep(&self.destination_hash)
@@ -626,6 +638,24 @@ impl LXMPeer {
 				unhandled_ids.push(transient_id);
 			}
 
+			// LXMF 1.3.2 (982c9fc): complete sync early when no messages remain after filtering.
+			if unhandled_ids.is_empty() {
+				log(
+					format!(
+						"No unhandled messages eligible to offer to peer {}, completing sync",
+						prettyhexrep(&self.destination_hash)
+					),
+					LOG_DEBUG,
+					false,
+					false,
+				);
+				self.state = Self::IDLE;
+				if let Some(link) = self.link.take() {
+					link.teardown();
+				}
+				return;
+			}
+
 			if let Some((key, _)) = &self.peering_key {
 				let offer = Value::Array(vec![
 					Value::Binary(key.clone()),
@@ -636,25 +666,21 @@ impl LXMPeer {
 
 				if let Some(link) = self.link.clone() {
 					let weak = self.self_handle.clone();
-					let response_cb = weak.clone().and_then(|weak| {
-						Some(Arc::new(move |receipt: reticulum_rust::link::RequestReceipt| {
+					let response_cb = weak.clone().map(|weak| Arc::new(move |receipt: reticulum_rust::link::RequestReceipt| {
 							if let Some(peer) = weak.upgrade() {
 								if let Ok(mut peer) = peer.lock() {
 									peer.offer_response(receipt);
 								}
 							}
-						}) as Arc<dyn Fn(reticulum_rust::link::RequestReceipt) + Send + Sync>)
-					});
+						}) as Arc<dyn Fn(reticulum_rust::link::RequestReceipt) + Send + Sync>);
 
-					let failed_cb = weak.and_then(|weak| {
-						Some(Arc::new(move |receipt: reticulum_rust::link::RequestReceipt| {
+					let failed_cb = weak.map(|weak| Arc::new(move |receipt: reticulum_rust::link::RequestReceipt| {
 							if let Some(peer) = weak.upgrade() {
 								if let Ok(mut peer) = peer.lock() {
 									peer.request_failed(receipt);
 								}
 							}
-						}) as Arc<dyn Fn(reticulum_rust::link::RequestReceipt) + Send + Sync>)
-					});
+						}) as Arc<dyn Fn(reticulum_rust::link::RequestReceipt) + Send + Sync>);
 
 					if let Err(e) = link.request(
 						Self::OFFER_REQUEST_PATH.to_string(),
@@ -663,7 +689,7 @@ impl LXMPeer {
 						failed_cb,
 						None,
 					) {
-						log(&format!("Peer sync request failed: {}", e), LOG_ERROR, false, false);
+						log(format!("Peer sync request failed: {}", e), LOG_ERROR, false, false);
 					} else {
 						self.last_offer = unhandled_ids;
 						self.state = Self::REQUEST_SENT;
@@ -675,7 +701,7 @@ impl LXMPeer {
 
 	pub fn request_failed(&mut self, _receipt: reticulum_rust::link::RequestReceipt) {
 		log(
-			&format!("Sync request to peer {} failed", self),
+			format!("Sync request to peer {} failed", self),
 			LOG_DEBUG,
 			false,
 			false,
@@ -712,9 +738,9 @@ impl LXMPeer {
 				}
 				return;
 			} else if code == Self::ERROR_THROTTLED {
-				let throttle_time = LXMRouter::PN_STAMP_THROTTLE as f64;
+				let throttle_time = LXMRouter::PN_STAMP_THROTTLE;
 				log(
-					&format!(
+					format!(
 						"Remote indicated that we're throttled, postponing sync for {}",
 						prettytime(throttle_time, false, false)
 					),
@@ -785,7 +811,7 @@ impl LXMPeer {
 
 		if !wanted_messages.is_empty() {
 			log(
-				&format!(
+				format!(
 					"Peer {} wanted {} of the available messages",
 					prettyhexrep(&self.destination_hash),
 					wanted_messages.len()
@@ -815,7 +841,7 @@ impl LXMPeer {
 			let mut buf = Vec::new();
 			let _ = rmpv::encode::write_value(&mut buf, &payload);
 			log(
-				&format!("Total transfer size for this sync is {}", prettysize(buf.len() as f64, "")),
+				format!("Total transfer size for this sync is {}", prettysize(buf.len() as f64, "")),
 				LOG_VERBOSE,
 				false,
 				false,
@@ -853,7 +879,7 @@ impl LXMPeer {
 					None,
 				)
 				.map_err(|e| {
-					log(&format!("Failed to create sync resource: {}", e), LOG_ERROR, false, false);
+					log(format!("Failed to create sync resource: {}", e), LOG_ERROR, false, false);
 					e
 				});
 
@@ -868,7 +894,7 @@ impl LXMPeer {
 			}
 		} else {
 			log(
-				&format!(
+				format!(
 					"Peer {} did not request any available messages, sync complete",
 					prettyhexrep(&self.destination_hash)
 				),
@@ -901,7 +927,7 @@ impl LXMPeer {
 					let rate = (resource.get_transfer_size() as f64 * 8.0) / (now() - started);
 					self.sync_transfer_rate = rate;
 					log(
-						&format!(
+						format!(
 							"Syncing messages to peer {} completed at {}",
 							prettyhexrep(&self.destination_hash),
 							prettyspeed(rate, "")
@@ -933,7 +959,7 @@ impl LXMPeer {
 				}
 			} else {
 				log(
-					&format!("Resource transfer for LXMF peer sync failed to {}", self),
+					format!("Resource transfer for LXMF peer sync failed to {}", self),
 					LOG_VERBOSE,
 					false,
 					false,
