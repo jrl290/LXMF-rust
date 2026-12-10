@@ -934,6 +934,10 @@ impl LXMRouter {
 		if let Ok(entries) = fs::read_dir(&messagepath) {
 			for entry in entries.flatten() {
 				let filename = entry.file_name().to_string_lossy().to_string();
+				if filename.contains(".tmp.") {
+					let _ = fs::remove_file(entry.path());
+					continue;
+				}
 				let components: Vec<&str> = filename.split('_').collect();
 				if components.len() < 3 {
 					continue;
@@ -957,12 +961,19 @@ impl LXMRouter {
 				let filepath = entry.path().to_string_lossy().to_string();
 				let msg_size = entry.metadata().map(|m| m.len() as usize).unwrap_or(0);
 
-				let destination_hash = match fs::read(&filepath) {
-					Ok(data) if data.len() >= LXMessage::DESTINATION_LENGTH => {
-						data[..LXMessage::DESTINATION_LENGTH].to_vec()
-					}
-					_ => continue,
-				};
+				if msg_size < LXMessage::DESTINATION_LENGTH {
+					continue;
+				}
+				// Lazy startup indexing: read only the 16-byte destination hash header
+				// instead of loading full multi-MB message bodies into RAM on boot.
+				let mut dest_buf = [0u8; LXMessage::DESTINATION_LENGTH];
+				let read_ok = fs::File::open(&filepath)
+					.and_then(|mut f| std::io::Read::read_exact(&mut f, &mut dest_buf))
+					.is_ok();
+				if !read_ok {
+					continue;
+				}
+				let destination_hash = dest_buf.to_vec();
 
 				let transient_id = match decode_hex(components[0]) {
 					Some(bytes) => bytes,
@@ -1520,10 +1531,15 @@ impl LXMRouter {
 					self.name_ledger.record_delivered(&lxm, name_ledger::unix_now());
 
 					if lxm.include_ticket {
+						let ts = now();
 						self.available_tickets
 							.last_deliveries
-							.insert(lxm.destination_hash.clone(), now());
-						self.save_available_tickets();
+							.insert(lxm.destination_hash.clone(), ts);
+						if let Ok(guard) = self.state_store.lock() {
+							if let Some(store) = guard.as_ref() {
+								store.mark_last_ticket_delivery(&lxm.destination_hash, ts);
+							}
+						}
 					}
 
 					// Fire state-change callback so the app knows without polling.
@@ -2435,7 +2451,11 @@ impl LXMRouter {
 			ticket: ticket.clone(),
 		};
 		inbound.insert(ticket.clone(), entry.clone());
-		self.save_available_tickets();
+		if let Ok(guard) = self.state_store.lock() {
+			if let Some(store) = guard.as_ref() {
+				store.store_inbound_ticket(destination_hash, &ticket, expires);
+			}
+		}
 		Some(entry)
 	}
 
@@ -2454,7 +2474,11 @@ impl LXMRouter {
 		self.available_tickets
 			.outbound
 			.insert(destination_hash.to_vec(), ticket_entry.clone());
-		self.save_available_tickets();
+		if let Ok(guard) = self.state_store.lock() {
+			if let Some(store) = guard.as_ref() {
+				store.remember_outbound_ticket(destination_hash, ticket_entry.expires, &ticket_entry.ticket);
+			}
+		}
 	}
 
 	pub fn get_inbound_tickets(&self, destination_hash: &[u8]) -> Option<Vec<Vec<u8>>> {
@@ -2817,8 +2841,8 @@ impl LXMRouter {
 		let mut removed_count = 0u64;
 		for (transient_id, filepath) in removed {
 			self.propagation_entries.remove(&transient_id);
-			if let Ok(guard) = self.peer_store.lock() {
-				if let Some(store) = guard.as_ref() {
+			if let Ok(mut guard) = self.peer_store.lock() {
+				if let Some(store) = guard.as_mut() {
 					store.prune_transient_id(&transient_id);
 				}
 			}
@@ -2851,8 +2875,8 @@ impl LXMRouter {
 					}
 					let _ = fs::remove_file(&entry.filepath);
 					self.propagation_entries.remove(&transient_id);
-			if let Ok(guard) = self.peer_store.lock() {
-				if let Some(store) = guard.as_ref() {
+			if let Ok(mut guard) = self.peer_store.lock() {
+				if let Some(store) = guard.as_mut() {
 					store.prune_transient_id(&transient_id);
 				}
 			}
@@ -2952,7 +2976,7 @@ impl LXMRouter {
 				if let Ok(record) = peer.to_record_bytes() {
 					let handled = peer.handled_messages(self);
 					let unhandled = peer.unhandled_messages(self);
-					let _ = store.save_peer_snapshot(dest_hash, &record, ts, &handled, &unhandled);
+					let _ = store.save_peer_snapshot_if_changed(dest_hash, &record, ts, &handled, &unhandled);
 				}
 			}
 		}
@@ -2967,7 +2991,11 @@ impl LXMRouter {
 		stats.insert("unpeered_propagation_rx_bytes".to_string(), self.unpeered_propagation_rx_bytes);
 		if let Ok(data) = rmp_serde::to_vec(&stats) {
 			let _ = fs::create_dir_all(&self.storagepath);
-			let _ = fs::write(format!("{}/node_stats", self.storagepath), data);
+			let stats_path = format!("{}/node_stats", self.storagepath);
+			let tmp_path = format!("{}.tmp.{}", stats_path, std::process::id());
+			if fs::write(&tmp_path, data).and_then(|_| fs::rename(&tmp_path, &stats_path)).is_err() {
+				let _ = fs::remove_file(&tmp_path);
+			}
 		}
 	}
 
@@ -4432,16 +4460,53 @@ impl LXMRouter {
 	}
 
 	/// Check if an advertised resource should be accepted
+	/// Hardened advertised-size check (covering both single-segment and split
+	/// multi-segment Resources) so a crafted split Resource cannot bypass
+	/// per-transfer limits on memory-constrained devices (Pi / Nebra / iOS NSE).
+	pub fn resource_advertised_size_within_limit(
+		advertisement: &ResourceAdvertisement,
+		limit_bytes: f64,
+	) -> bool {
+		let segments = advertisement.get_segments() as u64;
+		if segments == 0 {
+			return false;
+		}
+		if segments > 1 && (advertisement.i == 0 || advertisement.i > segments) {
+			return false;
+		}
+		let data_size = advertisement.get_data_size() as u64;
+		let transfer_size = advertisement.get_transfer_size() as u64;
+		let seg_bytes = data_size.max(transfer_size);
+		if (seg_bytes as f64) > limit_bytes {
+			return false;
+		}
+		if segments > 1 {
+			let full_seg = Resource::MAX_EFFICIENT_SIZE as u64;
+			let min_total = if advertisement.i == segments {
+				(segments - 1).saturating_mul(full_seg).saturating_add(data_size)
+			} else {
+				(segments - 1)
+					.saturating_mul(full_seg.min(seg_bytes.max(1)))
+					.saturating_add(1)
+			};
+			if (min_total as f64) > limit_bytes {
+				return false;
+			}
+		}
+		true
+	}
+
 	/// LXMF/LXMRouter.py delivery_resource_advertised(resource_advertisement).
 	pub fn delivery_resource_advertised(&self, advertisement: &ResourceAdvertisement) -> bool {
-		let size = advertisement.get_data_size() as f64;
 		let limit = self.delivery_per_transfer_limit * 1000.0;
 
-		if size > limit {
+		if !Self::resource_advertised_size_within_limit(advertisement, limit) {
 			log(
 				format!(
-					"Rejecting incoming LXMF delivery resource of {} bytes (exceeds limit of {} bytes)",
-					size, limit
+					"Rejecting incoming LXMF delivery resource of {} bytes ({} segments, exceeds limit of {} bytes)",
+					advertisement.get_data_size(),
+					advertisement.get_segments(),
+					limit
 				),
 				LOG_DEBUG,
 				false,
@@ -4741,13 +4806,14 @@ impl LXMRouter {
 			}
 		}
 
-		let size = advertisement.get_data_size() as f64;
 		let limit = self.propagation_per_sync_limit * 1000.0;
-		if size > limit {
+		if !Self::resource_advertised_size_within_limit(advertisement, limit) {
 			log(
 				format!(
-					"Rejecting incoming propagation resource of {} bytes (limit {})",
-					size, limit
+					"Rejecting incoming propagation resource of {} bytes ({} segments, limit {})",
+					advertisement.get_data_size(),
+					advertisement.get_segments(),
+					limit
 				),
 				LOG_DEBUG,
 				false,
@@ -5099,7 +5165,6 @@ impl LXMRouter {
 				self.propagation_transfer_progress = 1.0;
 				self.propagation_transfer_last_duplicates = Some(duplicates);
 				self.propagation_transfer_last_result = Some(messages.len());
-				self.save_locally_delivered_transient_ids();
 				if let Some(cb) = &self.sync_complete_callback {
 					let cb = cb.clone();
 					let count = messages.len() as u32;
@@ -5137,7 +5202,142 @@ impl LXMRouter {
 		buf
 	}
 
+	/// Iterative (non-recursive) MsgPack container nesting check so untrusted
+	/// wire control/signalling/sync frames cannot trigger stack overflow on
+	/// small-stack targets (iOS NSE / Raspberry Pi / Nebra Gen 1).
+	/// Note: `LXMessage` payloads continue using `msgpack_keys::NESTING_MAX_DEPTH`
+	/// (493) for exact RFed §17.14 & Python umsgpack parity.
+	pub fn wire_msgpack_within_depth(data: &[u8], max_depth: usize) -> bool {
+		let mut i = 0usize;
+		let mut stack: Vec<usize> = Vec::with_capacity(16);
+		while i < data.len() {
+			let b = data[i];
+			i += 1;
+			let mut push_container: Option<usize> = None;
+			match b {
+				// positive fixint, nil, false, true, negative fixint
+				0x00..=0x7f | 0xc0 | 0xc2 | 0xc3 | 0xe0..=0xff => {}
+				// fixmap
+				0x80..=0x8f => push_container = Some(((b & 0x0f) as usize) * 2),
+				// fixarray
+				0x90..=0x9f => push_container = Some((b & 0x0f) as usize),
+				// fixstr
+				0xa0..=0xbf => {
+					let len = (b & 0x1f) as usize;
+					i = i.saturating_add(len);
+				}
+				// bin8 / str8
+				0xc4 | 0xd9 => {
+					if i >= data.len() { return false; }
+					let len = data[i] as usize;
+					i = i.saturating_add(1).saturating_add(len);
+				}
+				// bin16 / str16
+				0xc5 | 0xda => {
+					if i + 2 > data.len() { return false; }
+					let len = u16::from_be_bytes([data[i], data[i + 1]]) as usize;
+					i = i.saturating_add(2).saturating_add(len);
+				}
+				// bin32 / str32
+				0xc6 | 0xdb => {
+					if i + 4 > data.len() { return false; }
+					let len = u32::from_be_bytes([data[i], data[i + 1], data[i + 2], data[i + 3]]) as usize;
+					i = i.saturating_add(4).saturating_add(len);
+				}
+				// ext8
+				0xc7 => {
+					if i >= data.len() { return false; }
+					let len = data[i] as usize;
+					i = i.saturating_add(2).saturating_add(len);
+				}
+				// ext16
+				0xc8 => {
+					if i + 2 > data.len() { return false; }
+					let len = u16::from_be_bytes([data[i], data[i + 1]]) as usize;
+					i = i.saturating_add(3).saturating_add(len);
+				}
+				// ext32
+				0xc9 => {
+					if i + 4 > data.len() { return false; }
+					let len = u32::from_be_bytes([data[i], data[i + 1], data[i + 2], data[i + 3]]) as usize;
+					i = i.saturating_add(5).saturating_add(len);
+				}
+				// float32 / uint32 / int32
+				0xca | 0xce | 0xd2 => i = i.saturating_add(4),
+				// float64 / uint64 / int64
+				0xcb | 0xcf | 0xd3 => i = i.saturating_add(8),
+				// uint8 / int8
+				0xcc | 0xd0 => i = i.saturating_add(1),
+				// uint16 / int16
+				0xcd | 0xd1 => i = i.saturating_add(2),
+				// fixext 1/2/4/8/16 (1 type byte + N data bytes)
+				0xd4 => i = i.saturating_add(2),
+				0xd5 => i = i.saturating_add(3),
+				0xd6 => i = i.saturating_add(5),
+				0xd7 => i = i.saturating_add(9),
+				0xd8 => i = i.saturating_add(17),
+				// array16
+				0xdc => {
+					if i + 2 > data.len() { return false; }
+					let len = u16::from_be_bytes([data[i], data[i + 1]]) as usize;
+					i += 2;
+					push_container = Some(len);
+				}
+				// array32
+				0xdd => {
+					if i + 4 > data.len() { return false; }
+					let len = u32::from_be_bytes([data[i], data[i + 1], data[i + 2], data[i + 3]]) as usize;
+					i += 4;
+					push_container = Some(len);
+				}
+				// map16
+				0xde => {
+					if i + 2 > data.len() { return false; }
+					let len = u16::from_be_bytes([data[i], data[i + 1]]) as usize;
+					i += 2;
+					push_container = Some(len.saturating_mul(2));
+				}
+				// map32
+				0xdf => {
+					if i + 4 > data.len() { return false; }
+					let len = u32::from_be_bytes([data[i], data[i + 1], data[i + 2], data[i + 3]]) as usize;
+					i += 4;
+					push_container = Some(len.saturating_mul(2));
+				}
+				// 0xc1 unused marker
+				0xc1 => return false,
+			}
+			if i > data.len() {
+				return false;
+			}
+			if let Some(count) = push_container {
+				if stack.len() + 1 > max_depth {
+					return false;
+				}
+				if count > 0 {
+					stack.push(count);
+					continue;
+				}
+			}
+			while let Some(rem) = stack.last_mut() {
+				*rem -= 1;
+				if *rem == 0 {
+					stack.pop();
+				} else {
+					break;
+				}
+			}
+			if stack.is_empty() {
+				break;
+			}
+		}
+		stack.is_empty()
+	}
+
 	fn decode_value(data: &[u8]) -> Option<Value> {
+		if !Self::wire_msgpack_within_depth(data, 64) {
+			return None;
+		}
 		read_value(&mut std::io::Cursor::new(data)).ok()
 	}
 
@@ -5331,7 +5531,13 @@ impl LXMRouter {
 					received,
 					stamp_suffix
 				);
-				if fs::write(&filepath, &stamped_data).is_ok() {
+				let tmp_path = format!("{}.tmp.{}", filepath, std::process::id());
+				let write_ok = fs::write(&tmp_path, &stamped_data)
+					.and_then(|_| fs::rename(&tmp_path, &filepath))
+					.is_ok();
+				if !write_ok {
+					let _ = fs::remove_file(&tmp_path);
+				} else {
 					self.propagation_entries.insert(
 						transient_id.clone(),
 						PropagationEntry {
@@ -5351,6 +5557,11 @@ impl LXMRouter {
 		}
 
 		self.locally_processed_transient_ids.remove(&transient_id);
+		if let Ok(guard) = self.state_store.lock() {
+			if let Some(store) = guard.as_ref() {
+				store.remove_locally_processed(&transient_id);
+			}
+		}
 		log("[PROP] client could not decrypt propagated message; leaving it on node for retry", LOG_NOTICE, false, false);
 		false
 	}
@@ -5380,9 +5591,7 @@ impl LXMRouter {
 			None,
 			None,
 		);
-		if !had && self.locally_delivered_transient_ids.contains_key(&transient_id) {
-			self.save_locally_delivered_transient_ids();
-		}
+		let _ = had;
 		delivered
 	}
 
@@ -5764,8 +5973,8 @@ impl LXMRouter {
 						if entry.destination_hash == remote_destination.hash {
 							let filepath = entry.filepath.clone();
 							self.propagation_entries.remove(&transient_id);
-			if let Ok(guard) = self.peer_store.lock() {
-				if let Some(store) = guard.as_ref() {
+			if let Ok(mut guard) = self.peer_store.lock() {
+				if let Some(store) = guard.as_mut() {
 					store.prune_transient_id(&transient_id);
 				}
 			}

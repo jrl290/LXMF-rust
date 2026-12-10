@@ -259,3 +259,157 @@ fn peer_store_incremental_snapshot_and_indexed_prune() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn peer_store_skips_unchanged_snapshot_writes() {
+    let dir = unique_temp_dir("peer_dirty");
+    let mut ps = PeerStore::open(dir.join("peers.db")).expect("open");
+    let peer = [0x55; 16];
+    let tid = vec![0x77; 32];
+
+    assert!(ps
+        .save_peer_snapshot_if_changed(&peer, b"rec-v1", 100.0, std::slice::from_ref(&tid), &[])
+        .expect("first write"));
+    assert!(
+        !ps.save_peer_snapshot_if_changed(&peer, b"rec-v1", 200.0, std::slice::from_ref(&tid), &[])
+            .expect("unchanged skipped"),
+        "unchanged peer snapshot must be skipped to preserve flash/SD longevity"
+    );
+    assert!(
+        ps.save_peer_snapshot_if_changed(&peer, b"rec-v2", 300.0, std::slice::from_ref(&tid), &[])
+            .expect("changed record writes"),
+        "modified peer record must write"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn split_resource_advertised_size_dos_cap() {
+    use lxmf_rust::lxm_router::LXMRouter;
+    use reticulum_rust::resource::{Resource, ResourceAdvertisement};
+
+    let make_adv = |d: u64, t: u64, i: u64, l: u64| ResourceAdvertisement {
+        t,
+        d,
+        n: 1,
+        h: vec![0; 16],
+        r: vec![0; 4],
+        o: vec![0; 16],
+        i,
+        l,
+        q: None,
+        f: 0,
+        m: Vec::new(),
+        e: false,
+        c: false,
+        s: l > 1,
+        u: false,
+        p: false,
+        x: false,
+        a: false,
+        link: None,
+    };
+
+    let limit_1mb = 1_000_000.0;
+    let limit_2_5mb = 2_500_000.0;
+
+    assert!(LXMRouter::resource_advertised_size_within_limit(
+        &make_adv(500_000, 500_000, 1, 1),
+        limit_1mb
+    ));
+    assert!(!LXMRouter::resource_advertised_size_within_limit(
+        &make_adv(100, 1_500_000, 1, 1),
+        limit_1mb
+    ));
+    assert!(!LXMRouter::resource_advertised_size_within_limit(
+        &make_adv(100, 100, 1, 0),
+        limit_1mb
+    ));
+    assert!(!LXMRouter::resource_advertised_size_within_limit(
+        &make_adv(100, 100, 5, 2),
+        limit_2_5mb
+    ));
+    let max_seg = Resource::MAX_EFFICIENT_SIZE as u64;
+    assert!(LXMRouter::resource_advertised_size_within_limit(
+        &make_adv(max_seg, max_seg, 1, 2),
+        limit_2_5mb
+    ));
+    assert!(LXMRouter::resource_advertised_size_within_limit(
+        &make_adv(200_000, 200_000, 2, 2),
+        limit_2_5mb
+    ));
+    assert!(!LXMRouter::resource_advertised_size_within_limit(
+        &make_adv(900_000, 900_000, 1, 500),
+        limit_2_5mb
+    ));
+}
+
+#[test]
+fn enable_propagation_lazy_index_and_stale_tmp_cleanup() {
+    use lxmf_rust::lxm_router::LXMRouter;
+    use reticulum_rust::identity::Identity;
+
+    let dir = unique_temp_dir("lazy_idx");
+    let store_dir = dir.join("lxmf").join("messagestore");
+    fs::create_dir_all(&store_dir).unwrap();
+
+    let tid = [0xABu8; 32];
+    let tid_hex: String = tid.iter().map(|b| format!("{:02x}", b)).collect();
+    let dest = [0xCDu8; 16];
+    let mut body = dest.to_vec();
+    body.extend_from_slice(&vec![0xEF; 4096]);
+    fs::write(store_dir.join(format!("{tid_hex}_1700000000_16")), &body).unwrap();
+
+    let stale_tmp = store_dir.join(format!("{tid_hex}_1700000001_16.tmp.9999"));
+    fs::write(&stale_tmp, b"partial-torn-write").unwrap();
+
+    let router = LXMRouter::new(
+        Some(Identity::new(true)),
+        dir.to_string_lossy().into_owned(),
+        None,
+        None,
+        None,
+        None,
+        None,
+        false,
+        false,
+        Vec::new(),
+        None,
+        false,
+        0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        None,
+    )
+    .expect("router");
+    let mut r = router.lock().unwrap();
+    r.enable_propagation().expect("enable_propagation");
+
+    assert!(!stale_tmp.exists(), "stale .tmp file must be cleaned on boot");
+    let entry = r
+        .propagation_entries
+        .get(tid.as_slice())
+        .expect("indexed entry");
+    assert_eq!(entry.destination_hash, dest.to_vec());
+    assert_eq!(entry.size, body.len());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wire_msgpack_depth_guard_blocks_deep_nesting_without_stack_overflow() {
+    use lxmf_rust::lxm_router::LXMRouter;
+
+    // 5,000 nested 1-element MsgPack arrays + nil: must return false iteratively
+    // without touching recursion or overflowing the stack.
+    let mut deep = vec![0x91u8; 5000];
+    deep.push(0xc0);
+    assert!(!LXMRouter::wire_msgpack_within_depth(&deep, 64));
+
+    // 10 nested arrays -> well within 64-container cap -> allowed
+    let mut shallow = vec![0x91u8; 10];
+    shallow.push(0xc0);
+    assert!(LXMRouter::wire_msgpack_within_depth(&shallow, 64));
+}

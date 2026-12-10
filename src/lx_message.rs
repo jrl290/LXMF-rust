@@ -677,7 +677,8 @@ impl LXMessage {
 		}
 	}
 
-	pub fn get_propagation_stamp(&mut self, target_cost: f64) -> Result<Option<Vec<u8>>, String> {
+	pub fn get_propagation_stamp(&mut self, target_cost: impl Into<f64>) -> Result<Option<Vec<u8>>, String> {
+        let target_cost: f64 = target_cost.into();
 		if let Some(stamp) = self.propagation_stamp.as_ref() {
 			return Ok(Some(stamp.clone()));
 		}

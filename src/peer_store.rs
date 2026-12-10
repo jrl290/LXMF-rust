@@ -6,6 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use rusqlite::{params, Connection};
+use sha2::{Digest, Sha256};
 
 pub const DB_FILE: &str = "peers.db";
 const CURRENT_VERSION: i64 = 1;
@@ -23,6 +24,7 @@ pub struct StoredPeer {
 pub struct PeerStore {
     db_path: PathBuf,
     conn: Connection,
+    last_fingerprints: HashMap<Vec<u8>, [u8; 32]>,
 }
 
 impl PeerStore {
@@ -67,7 +69,7 @@ impl PeerStore {
         ))
         .map_err(|e| format!("init peers.db schema: {e}"))?;
 
-        Ok(Self { db_path, conn })
+        Ok(Self { db_path, conn, last_fingerprints: HashMap::new() })
     }
 
     pub fn db_path(&self) -> &Path {
@@ -87,6 +89,7 @@ impl PeerStore {
     }
 
     pub fn remove_peer(&mut self, destination_hash: &[u8]) -> bool {
+        self.last_fingerprints.remove(destination_hash);
         let Ok(tx) = self.conn.transaction() else { return false };
         let ok = tx
             .execute("DELETE FROM peer_messages WHERE peer_hash = ?1", params![destination_hash])
@@ -105,10 +108,49 @@ impl PeerStore {
             .is_ok()
     }
 
-    pub fn prune_transient_id(&self, transient_id: &[u8]) -> usize {
+    pub fn prune_transient_id(&mut self, transient_id: &[u8]) -> usize {
+        self.last_fingerprints.clear();
         self.conn
             .execute("DELETE FROM peer_messages WHERE transient_id = ?1", params![transient_id])
             .unwrap_or(0)
+    }
+
+    fn snapshot_fingerprint(
+        record: &[u8],
+        handled_ids: &[Vec<u8>],
+        unhandled_ids: &[Vec<u8>],
+    ) -> [u8; 32] {
+        let mut h = Sha256::new();
+        h.update((record.len() as u64).to_le_bytes());
+        h.update(record);
+        h.update((handled_ids.len() as u64).to_le_bytes());
+        for id in handled_ids {
+            h.update(id);
+        }
+        h.update((unhandled_ids.len() as u64).to_le_bytes());
+        for id in unhandled_ids {
+            h.update(id);
+        }
+        h.finalize().into()
+    }
+
+    /// Persist a peer snapshot only if its record or handled/unhandled IDs changed
+    /// since the last write/load. Returns `Ok(true)` if written, `Ok(false)` if unchanged.
+    pub fn save_peer_snapshot_if_changed(
+        &mut self,
+        destination_hash: &[u8],
+        record: &[u8],
+        updated: f64,
+        handled_ids: &[Vec<u8>],
+        unhandled_ids: &[Vec<u8>],
+    ) -> Result<bool, String> {
+        let fp = Self::snapshot_fingerprint(record, handled_ids, unhandled_ids);
+        if self.last_fingerprints.get(destination_hash) == Some(&fp) {
+            return Ok(false);
+        }
+        self.save_peer_snapshot(destination_hash, record, updated, handled_ids, unhandled_ids)?;
+        self.last_fingerprints.insert(destination_hash.to_vec(), fp);
+        Ok(true)
     }
 
     pub fn save_peer_snapshot(
@@ -119,6 +161,7 @@ impl PeerStore {
         handled_ids: &[Vec<u8>],
         unhandled_ids: &[Vec<u8>],
     ) -> Result<(), String> {
+        let fp = Self::snapshot_fingerprint(record, handled_ids, unhandled_ids);
         let tx = self.conn.transaction().map_err(|e| format!("begin peer snapshot tx: {e}"))?;
         tx.execute(
             "INSERT INTO peers (destination_hash, record, updated) VALUES (?1, ?2, ?3) \
@@ -146,7 +189,9 @@ impl PeerStore {
                     .map_err(|e| format!("insert unhandled peer msg: {e}"))?;
             }
         }
-        tx.commit().map_err(|e| format!("commit peer snapshot: {e}"))
+        tx.commit().map_err(|e| format!("commit peer snapshot: {e}"))?;
+        self.last_fingerprints.insert(destination_hash.to_vec(), fp);
+        Ok(())
     }
 
     pub fn load_all(&self) -> Vec<StoredPeer> {

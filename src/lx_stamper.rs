@@ -40,9 +40,10 @@ pub const PN_VALIDATION_POOL_MIN_SIZE: usize = 256;
 /// backed by `reticulum_rust::stamps::generate_stamp_with_options`.
 pub fn generate_stamp(
     message_id: &[u8],
-    stamp_cost: f64,
+    stamp_cost: impl Into<f64>,
     expand_rounds: usize,
 ) -> (Option<Vec<u8>>, f64) {
+    let stamp_cost: f64 = stamp_cost.into();
     match reticulum_rust::stamps::generate_stamp_with_options(
         message_id,
         stamp_cost,
@@ -76,8 +77,9 @@ pub fn validate_peering_key(peering_id: &[u8], peering_key: &[u8], target_cost: 
 /// Returns `Some((transient_id, lxm_data, stamp_value_f64, stamp))`.
 pub fn validate_pn_stamp(
     transient_data: &[u8],
-    target_cost: f64,
+    target_cost: impl Into<f64>,
 ) -> Option<(Vec<u8>, Vec<u8>, f64, Vec<u8>)> {
+    let target_cost: f64 = target_cost.into();
     if transient_data.len() <= LXMessage::LXMF_OVERHEAD + STAMP_SIZE {
         return None;
     }
