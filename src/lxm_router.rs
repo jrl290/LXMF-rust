@@ -6200,6 +6200,21 @@ mod display_name_router_tests {
 		assert_eq!(r.message_display_name.as_deref(), Some("Private Name"), "the two names are independent");
 	}
 
+	/// The longest announce: a ratchet, a name of 64 four-byte characters, a
+	/// stamp cost, and the network stamp of Reticulum 1.6.
+	#[test]
+	fn the_longest_announce_fits_a_packet() {
+		let (router, destination) = router("longest", None);
+		let mut r = router.lock().unwrap();
+		let hash = destination.hash.clone();
+		r.set_inbound_stamp_cost(&hash, Some(254));
+		r.set_announce_display_name(Some(&"\u{1F980}".repeat(100)));
+		let app_data = r.get_announce_app_data(&hash).unwrap().len() + reticulum_rust::network_stamps::ANNOUNCE_EXTENSION_LEN;
+		// Public key, name hash, random hash, ratchet, signature.
+		let announce = 64 + 10 + 10 + 32 + 64 + app_data;
+		assert!(announce <= reticulum_rust::packet::MDU, "{announce} bytes");
+	}
+
 	/// The auto-announce daemon announces the published entry's app_data:
 	/// a name change must reach it, not only the router's own copy.
 	#[test]
