@@ -25,7 +25,7 @@ use reticulum_rust::transport::Transport;
 use reticulum_rust::{hexrep, log, prettyhexrep, prettytime, LOG_DEBUG, LOG_ERROR, LOG_NOTICE, LOG_VERBOSE, LOG_WARNING};
 
 use crate::handlers::{delivery_announce_handler, propagation_announce_handler};
-use crate::lx_message::{LXMessage, mark_delivered_shared, link_packet_timed_out_shared, mark_propagated_shared, propagation_packet_timed_out_shared, request_prop_fallback_shared, transfer_progress_reporter};
+use crate::lx_message::{LXMessage, mark_delivered_shared, packed_for_recipient_shared, link_packet_timed_out_shared, mark_propagated_shared, propagation_packet_timed_out_shared, request_prop_fallback_shared, transfer_progress_reporter};
 use crate::lx_stamper;
 use crate::lxmf::{cost_from_value, flexibility_from_value, pn_announce_data_is_valid, APP_NAME, FIELD_TICKET};
 use crate::lxm_peer::LXMPeer;
@@ -679,7 +679,13 @@ impl LXMRouter {
 		}
 	}
 
+	/// The stamp cost `destination_hash` asks of a message. Its last announce
+	/// says it; `outbound_stamp_costs`, which holds only the costs of watched
+	/// destinations, answers when no announce is known.
 	pub fn get_outbound_stamp_cost(&self, destination_hash: &[u8]) -> Option<u32> {
+		if reticulum_rust::identity::Identity::recall_app_data(destination_hash).is_some() {
+			return crate::lxmf::peer_stamp_cost(destination_hash);
+		}
 		self.outbound_stamp_costs
 			.get(destination_hash)
 			.map(|entry| entry.1)
@@ -1698,13 +1704,14 @@ impl LXMRouter {
 									lxm.progress = 0.05;
 									log(&format!("[POB][{}] DIRECT AppLinks::send starting", message_label), LOG_NOTICE, false, false);
 
+									let msg_bytes = message.clone();
 									let msg_del = message.clone();
 									let msg_prop = message.clone();
 									let msg_fail = message.clone();
 									let wake_tx_prop = self.outbound_wake_tx.clone();
 									AppLinks::send_with_compression(
 										&dest_hash,
-										packed,
+										Arc::new(move || packed_for_recipient_shared(&msg_bytes)),
 										crate::lxmf::peer_accepts_compression(&dest_hash),
 										Arc::new(move || {
 											// NEVER REMOVE EVER — see DESIGN_PRINCIPLES.md §1
@@ -2183,8 +2190,8 @@ impl LXMRouter {
 			}
 
 			if lxm.stamp_cost.is_none() {
-				if let Some((_, stamp_cost)) = self.outbound_stamp_costs.get(&destination_hash) {
-					lxm.stamp_cost = Some(*stamp_cost);
+				if let Some(stamp_cost) = self.get_outbound_stamp_cost(&destination_hash) {
+					lxm.stamp_cost = Some(stamp_cost);
 					log(
 						&format!(
 							"No stamp cost set on LXM to {}, autoconfigured to {}",
@@ -6077,6 +6084,9 @@ mod tests {
 			direct.contains("Some(transfer_progress_reporter(&message)),"),
 			"the DIRECT send must hand AppLinks the message's progress reporter"
 		);
+		// The bytes are asked for when a link is about to carry them: the
+		// recipient's announce may have come only with the send's own route.
+		assert!(direct.contains("Arc::new(move || packed_for_recipient_shared(&msg_bytes)),"));
 		let held = call("AppLinks::send_on_held_link(");
 		assert!(
 			held.contains("Some(transfer_progress_reporter(&message)),"),
@@ -6319,6 +6329,28 @@ mod display_name_router_tests {
 			LXMessage::new(Some(destination), Some(source.clone()), Some(b"hi".to_vec()), None, None,
 				Some(LXMessage::PROPAGATED), None, None, None, false).unwrap(),
 		))
+	}
+
+	/// The cost comes from the recipient's last announce, also when nothing
+	/// had the router watch it: until 2026-12-16 only a watched destination's
+	/// cost was known, and a message to any other went without its stamp.
+	#[test]
+	fn a_message_takes_the_cost_its_recipients_last_announce_asks() {
+		let (router, source) = router("announced-cost", None);
+		let recipient = Identity::new(true);
+		let message = outbound(&source, &recipient);
+		let to = message.lock().unwrap().destination_hash.clone();
+		let key = recipient.get_public_key().unwrap();
+		assert_eq!(router.lock().unwrap().get_outbound_stamp_cost(&to), None, "never heard");
+		router.lock().unwrap().update_stamp_cost(&to, Some(5));
+		assert_eq!(router.lock().unwrap().get_outbound_stamp_cost(&to), Some(5), "kept from before");
+
+		Identity::remember_destination(&to, &key, Some(vec![0x93, 0xc0, 8, 0x91, 0x00])).unwrap();
+		router.lock().unwrap().handle_outbound(message.clone());
+		assert_eq!(message.lock().unwrap().stamp_cost, Some(8), "what it asks now");
+
+		Identity::remember_destination(&to, &key, Some(vec![0x93, 0xc0, 0xc0, 0x91, 0x00])).unwrap();
+		assert_eq!(router.lock().unwrap().get_outbound_stamp_cost(&to), None, "it asks none any more");
 	}
 
 	/// §4.1: handle_outbound writes the decision before the first pack, so the

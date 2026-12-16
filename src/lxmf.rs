@@ -191,6 +191,13 @@ pub fn stamp_cost_from_app_data(app_data: Option<&[u8]>) -> Option<i64> {
 	}
 }
 
+/// The stamp cost `destination_hash` asks of a message, from the last announce
+/// heard of it. None when that asks for none, and when none was heard.
+pub fn peer_stamp_cost(destination_hash: &[u8]) -> Option<u32> {
+	let app_data = reticulum_rust::identity::Identity::recall_app_data(destination_hash);
+	stamp_cost_from_app_data(app_data.as_deref()).and_then(|cost| u32::try_from(cost).ok())
+}
+
 pub fn pn_name_from_app_data(app_data: Option<&[u8]>) -> Option<String> {
 	let data = app_data?;
 	if !pn_announce_data_is_valid(data) {

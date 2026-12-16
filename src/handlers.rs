@@ -46,8 +46,7 @@ pub fn delivery_announce_handler(router: Arc<Mutex<LXMRouter>>) -> AnnounceHandl
 				return;
 			}
 
-			let stamp_cost = stamp_cost_from_app_data(Some(app_data))
-				.and_then(|value| if value >= 0 { Some(value as u32) } else { None });
+			let stamp_cost = stamp_cost_from_app_data(Some(app_data)).and_then(|cost| u32::try_from(cost).ok());
 
 			router.update_stamp_cost(destination_hash, stamp_cost);
 

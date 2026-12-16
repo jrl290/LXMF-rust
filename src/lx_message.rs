@@ -13,7 +13,7 @@ use reticulum_rust::link::LinkHandle;
 use reticulum_rust::packet::{self, Packet};
 use reticulum_rust::resource::{Resource, ResourceData, ResourceStatus};
 use reticulum_rust::transport::Transport;
-use reticulum_rust::{hexrep, log, LOG_DEBUG, LOG_ERROR, LOG_NOTICE};
+use reticulum_rust::{hexrep, log, prettyhexrep, LOG_DEBUG, LOG_ERROR, LOG_NOTICE};
 
 use crate::lx_stamper as lx_stamper;
 use crate::lxmf::APP_NAME;
@@ -1926,6 +1926,43 @@ pub(crate) fn mark_delivered_shared(handle: &Arc<Mutex<LXMessage>>) {
 	report_late_delivery(late);
 }
 
+/// The bytes of a DIRECT message, for a link that is about to carry them.
+///
+/// A message may have been handed over, and packed, before its recipient was
+/// ever heard. The send's own path request then brings the recipient's
+/// announce, and with it the stamp cost the recipient asks. A message that
+/// has no stamp worth that gets one here. The recipient proves a message
+/// before it looks at the stamp, so one without it shows as delivered to the
+/// sender and is dropped: NomadNet 1.5.2 asks for 20 by default (2026-12-16).
+///
+/// A stamp is neither in the message's hash nor under its signature, so the
+/// message stays the same one. The search runs without the message's lock,
+/// which the router's pass takes for every message waiting.
+pub(crate) fn packed_for_recipient_shared(handle: &Arc<Mutex<LXMessage>>) -> Vec<u8> {
+	let message = handle.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+	let packed = message.packed.clone().unwrap_or_default();
+	// A ticket from the recipient stands in for a stamp of any cost.
+	let stamped_for = if message.outbound_ticket.is_some() { u32::MAX } else { message.stamp_cost.unwrap_or(0) };
+	let asked = crate::lxmf::peer_stamp_cost(&message.destination_hash).filter(|cost| *cost > stamped_for);
+	let (Some(cost), Some(message_id)) = (asked, message.message_id.clone()) else { return packed };
+	log(format!("{} asks for a stamp of cost {}, making it before {} leaves", prettyhexrep(&message.destination_hash), cost, *message), LOG_NOTICE, false, false);
+	drop(message);
+
+	let (Some(stamp), value) = lx_stamper::generate_stamp(&message_id, cost, lx_stamper::WORKBLOCK_EXPAND_ROUNDS) else { return packed };
+	let Ok(mut message) = handle.lock() else { return packed };
+	message.stamp_cost = Some(cost);
+	message.stamp = Some(stamp);
+	message.stamp_value = Some(value);
+	message.stamp_valid = true;
+	message.defer_stamp = false;
+	message.packed = None;
+	if let Err(e) = message.pack(true) {
+		log(format!("Could not put the stamp on {}: {}", *message, e), LOG_ERROR, false, false);
+		message.packed = Some(packed);
+	}
+	message.packed.clone().unwrap_or_default()
+}
+
 pub(crate) fn mark_propagated_shared(handle: &Arc<Mutex<LXMessage>>) {
 	if let Ok(mut message) = handle.lock() {
 		message.mark_propagated();
@@ -2069,6 +2106,58 @@ mod tests {
 	use super::*;
 	use reticulum_rust::destination::{Destination, DestinationType};
 	use reticulum_rust::identity::Identity;
+
+	/// A delivery announce's app_data: no name, and `cost` asked of a message.
+	fn asks_for(cost: u8) -> Option<Vec<u8>> {
+		Some(vec![0x93, 0xc0, cost, 0x91, 0x00])
+	}
+
+	/// A message handed over before its recipient was ever heard is packed
+	/// without a stamp. Once the recipient's announce is known its bytes carry
+	/// the stamp that announce asks for, and it is still the same message.
+	/// Until 2026-12-16 it went as first packed, and NomadNet dropped it.
+	#[test]
+	fn the_first_message_to_an_address_gets_the_stamp_its_announce_asks_for() {
+		let mut message = make_message(LXMessage::DIRECT, b"hi", b"");
+		message.pack(false).expect("packs");
+		let (to, hash) = (message.destination_hash.clone(), message.hash.clone());
+		let key = message.destination().unwrap().identity.as_ref().unwrap().get_public_key().unwrap();
+		Identity::remember_destination(&message.source_hash, &message.source().unwrap().identity.as_ref().unwrap().get_public_key().unwrap(), None).unwrap();
+		let unstamped = message.packed.clone().unwrap();
+		let message = Arc::new(Mutex::new(message));
+		let carried = |bytes: &[u8]| LXMessage::unpack_from_bytes(bytes, None).expect("unpacks");
+
+		assert_eq!(packed_for_recipient_shared(&message), unstamped, "never heard: as it was packed");
+		assert!(carried(&unstamped).stamp.is_none());
+
+		Identity::remember_destination(&to, &key, asks_for(8)).unwrap();
+		let stamped = packed_for_recipient_shared(&message);
+		let mut arrived = carried(&stamped);
+		assert!(arrived.validate_stamp(8, None), "worth what the announce asks");
+		assert_eq!((arrived.hash.clone(), arrived.content.clone()), (hash, b"hi".to_vec()), "the same message");
+		assert!(arrived.signature_validated, "its signature holds");
+
+		// Asked again by the next tier, and by a recipient that asks less.
+		assert_eq!(packed_for_recipient_shared(&message), stamped);
+		Identity::remember_destination(&to, &key, asks_for(4)).unwrap();
+		assert_eq!(packed_for_recipient_shared(&message), stamped);
+		// A recipient that asks more than the stamp was made for.
+		Identity::remember_destination(&to, &key, asks_for(12)).unwrap();
+		assert!(carried(&packed_for_recipient_shared(&message)).validate_stamp(12, None));
+	}
+
+	/// A ticket stands in for a stamp of any cost: no search is made.
+	#[test]
+	fn a_message_with_a_ticket_leaves_as_it_was_packed() {
+		let mut message = make_message(LXMessage::DIRECT, b"hi", b"");
+		message.outbound_ticket = Some(vec![7; LXMessage::TICKET_LENGTH]);
+		message.defer_stamp = false;
+		message.pack(false).expect("packs");
+		let key = message.destination().unwrap().identity.as_ref().unwrap().get_public_key().unwrap();
+		Identity::remember_destination(&message.destination_hash, &key, asks_for(200)).unwrap();
+		let packed = message.packed.clone().unwrap();
+		assert_eq!(packed_for_recipient_shared(&Arc::new(Mutex::new(message))), packed);
+	}
 
 	/// Build a minimal LXMessage ready for pack() with desired_method = PROPAGATED.
 	/// Uses two freshly-generated in-memory identities (no RNS runtime required).
