@@ -214,7 +214,12 @@ impl LXMessage {
 	pub const LXMF_OVERHEAD: usize =
 		2 * Self::DESTINATION_LENGTH + Self::SIGNATURE_LENGTH + Self::TIMESTAMP_SIZE + Self::STRUCT_OVERHEAD;
 
-	pub const ENCRYPTED_PACKET_MDU: usize = packet::ENCRYPTED_MDU + Self::TIMESTAMP_SIZE;
+	/// What a message that goes as one packet may come to, as LXMF 1.3 has it:
+	/// 287 bytes of content. Its packet is at most 483 bytes, and 499 once a
+	/// transport node has put an address in. LXMF 1.1 allowed 8 bytes more, up
+	/// to 515 in transit: an RNode interface carries 508, and Reticulum 1.6
+	/// drops a frame larger than its interface carries.
+	pub const ENCRYPTED_PACKET_MDU: usize = packet::ENCRYPTED_MDU;
 	pub const ENCRYPTED_PACKET_MAX_CONTENT: usize =
 		Self::ENCRYPTED_PACKET_MDU - Self::LXMF_OVERHEAD + Self::DESTINATION_LENGTH;
 
@@ -2152,6 +2157,23 @@ mod tests {
 		}
 		let mut msg = make_message(LXMessage::PROPAGATED, b"", b"");
 		msg.pack(false).expect("an empty PROPAGATED message packs too");
+	}
+
+	/// 287 bytes of content are the most that go as one packet, LXMF 1.3's
+	/// limit. The packet is 483 bytes, and 499 with the 16-byte address a
+	/// transport node puts in. One byte more goes over a link.
+	#[test]
+	fn a_message_in_one_packet_is_at_most_499_bytes_in_transit() {
+		let mut largest = make_message(LXMessage::OPPORTUNISTIC, &[b'x'; 287], b"");
+		largest.pack(false).expect("pack");
+		assert_eq!(largest.method, LXMessage::OPPORTUNISTIC);
+		let mut packet = largest.as_packet().expect("packet");
+		packet.pack().expect("the packet packs");
+		assert_eq!(packet.raw.len() + LXMessage::DESTINATION_LENGTH, 499);
+
+		let mut longer = make_message(LXMessage::OPPORTUNISTIC, &[b'x'; 288], b"");
+		longer.pack(false).expect("pack");
+		assert_eq!(longer.method, LXMessage::DIRECT);
 	}
 
 	/// A spawned link, as a delivery link is.
